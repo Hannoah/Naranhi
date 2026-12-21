@@ -14,7 +14,7 @@ pub use prompt::{
     ContextWindow, EDIT_SYSTEM_PROMPT, EditPayload, EditResponse, GlossaryPair, SentPayload, TRANSLATE_SYSTEM_PROMPT, TranslatePayload,
     TranslateResponse, parse_json_with_fallback, validate_edit_response, validate_translate_response,
 };
-pub use provider::{AnthropicProvider, Caps, ChatMessage, ChatRequest, ChatResponse, MockProvider, OpenAiCompatibleProvider, Provider};
+pub use provider::{AnthropicProvider, Caps, ChatMessage, ChatRequest, ChatResponse, CliProvider, MockProvider, OpenAiCompatibleProvider, Provider};
 pub use translator::{BATCH_SIZE, TranslateSummary, TranslationService};
 
 #[cfg(test)]
@@ -197,5 +197,37 @@ selection = "foundry"
         assert!(!store.is_ignored("shall", "해야 한다").unwrap());
         store.mark_ignored("shall", "해야 한다").unwrap();
         assert!(store.is_ignored("shall", "해야 한다").unwrap());
+    }
+
+    #[test]
+    fn cli_provider_configs_build_cleanly() {
+        let cfg = AppConfig::load_from_str(
+            r#"
+[provider.claude_cli]
+kind = "claude_cli"
+model = "sonnet"
+
+[provider.copilot_cli]
+kind = "copilot_cli"
+
+[provider.codex_cli]
+kind = "codex_cli"
+
+[provider.custom_cli]
+kind = "cli"
+command = "my-llm"
+args = ["--json"]
+
+[routing]
+full = "claude_cli"
+selection = "claude_cli"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.provider_names(), vec!["claude_cli", "codex_cli", "copilot_cli", "custom_cli"]);
+        assert_eq!(cfg.build_provider("claude_cli").unwrap().model(), "sonnet");
+        assert_eq!(cfg.build_provider("copilot_cli").unwrap().model(), "copilot-cli");
+        assert_eq!(cfg.build_provider("codex_cli").unwrap().model(), "codex-cli");
+        assert_eq!(cfg.build_provider("custom_cli").unwrap().name(), "custom_cli");
     }
 }

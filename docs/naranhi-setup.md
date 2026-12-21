@@ -7,6 +7,24 @@ Naranhi는 WordCraft(`storytold/wordcraft` v0.21.0) 포크 기반의 이중언�
 API 키는 평문으로 설정 파일에 넣지 말고, 반드시 OS 키체인 참조(`keychain:<entry>`)만 사용합니다.
 
 ```toml
+[provider.claude_cli]
+kind = "claude_cli"    # 설치된 Claude Code CLI 사용 (claude -p --output-format text)
+model = ""             # 비워두면 CLI 기본 모델 사용
+max_concurrency = 2
+timeout_secs = 120
+
+[provider.copilot_cli]
+kind = "copilot_cli"   # 설치된 GitHub Copilot CLI 사용
+model = ""
+max_concurrency = 2
+timeout_secs = 120
+
+[provider.codex_cli]
+kind = "codex_cli"     # 설치된 OpenAI Codex CLI 사용
+model = ""
+max_concurrency = 2
+timeout_secs = 120
+
 [provider.foundry]
 kind = "openai_compatible"
 base_url = "https://<resource>.openai.azure.com/openai/v1"
@@ -26,7 +44,7 @@ max_concurrency = 2
 timeout_secs = 120
 internal = true
 
-[provider.claude]
+[provider.claude_api]
 kind = "anthropic"
 base_url = "https://api.anthropic.com"
 model = "claude-sonnet-4-20250514"
@@ -36,8 +54,8 @@ timeout_secs = 60
 internal = false
 
 [routing]
-full = "foundry"
-selection = "foundry"
+full = "claude_cli"
+selection = "claude_cli"
 ```
 
 ## 2. 실행 방법

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
-use crate::provider::{AnthropicProvider, Caps, OpenAiCompatibleProvider, Provider};
+use crate::provider::{AnthropicProvider, Caps, CliProvider, OpenAiCompatibleProvider, Provider};
 
 pub const KEYCHAIN_PREFIX: &str = "keychain:";
 pub const KEYCHAIN_SERVICE: &str = "Naranhi";
@@ -12,8 +12,14 @@ pub const KEYCHAIN_SERVICE: &str = "Naranhi";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub kind: String,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
     #[serde(default)]
     pub api_key_ref: String,
     #[serde(default)]
@@ -87,16 +93,47 @@ impl AppConfig {
         Self::load_from_str(&raw)
     }
 
+    pub fn provider_names(&self) -> Vec<String> {
+        self.provider.keys().cloned().collect()
+    }
+
     pub fn build_provider(&self, name: &str) -> Result<Box<dyn Provider>, LlmError> {
         let cfg = self.provider.get(name).ok_or_else(|| LlmError::Config(format!("unknown provider '{name}'")))?;
-        let api_key = resolve_api_key(&cfg.api_key_ref)?;
         let caps = Caps { json_mode: cfg.json_mode, max_context_tokens: cfg.max_context_tokens, max_concurrency: cfg.max_concurrency.max(1) };
         let ca = if cfg.ca_cert.trim().is_empty() { None } else { Some(cfg.ca_cert.as_str()) };
         match cfg.kind.as_str() {
             "openai_compatible" => {
-                Ok(Box::new(OpenAiCompatibleProvider::new(name, &cfg.base_url, &cfg.model, api_key, ca, caps)?.with_internal(cfg.internal)))
+                let api_key = resolve_api_key(&cfg.api_key_ref)?;
+                Ok(Box::new(
+                    OpenAiCompatibleProvider::new(name, &cfg.base_url, &cfg.model, api_key, ca, caps)?
+                        .with_internal(cfg.internal)
+                        .with_timeout(cfg.timeout_secs)?,
+                ))
             }
-            "anthropic" => Ok(Box::new(AnthropicProvider::new(name, &cfg.base_url, &cfg.model, api_key, ca, caps)?.with_internal(cfg.internal))),
+            "anthropic" => {
+                let api_key = resolve_api_key(&cfg.api_key_ref)?;
+                Ok(Box::new(AnthropicProvider::new(name, &cfg.base_url, &cfg.model, api_key, ca, caps)?.with_internal(cfg.internal)))
+            }
+            "claude_cli" => {
+                Ok(Box::new(CliProvider::claude_cli(name, &cfg.command, &cfg.model, caps).with_internal(cfg.internal).with_timeout(cfg.timeout_secs)))
+            }
+            "copilot_cli" => Ok(Box::new(
+                CliProvider::copilot_cli(name, &cfg.command, &cfg.model, caps).with_internal(cfg.internal).with_timeout(cfg.timeout_secs),
+            )),
+            "codex_cli" => {
+                Ok(Box::new(CliProvider::codex_cli(name, &cfg.command, &cfg.model, caps).with_internal(cfg.internal).with_timeout(cfg.timeout_secs)))
+            }
+            "cli" => {
+                if cfg.command.trim().is_empty() {
+                    return Err(LlmError::Config(format!("provider '{name}' (kind='cli') requires `command`")));
+                }
+                let model = if cfg.model.trim().is_empty() { name.to_string() } else { cfg.model.clone() };
+                Ok(Box::new(
+                    CliProvider::new(name, cfg.command.trim(), cfg.args.clone(), model, caps)
+                        .with_internal(cfg.internal)
+                        .with_timeout(cfg.timeout_secs),
+                ))
+            }
             other => Err(LlmError::Config(format!("unsupported provider kind '{other}'"))),
         }
     }

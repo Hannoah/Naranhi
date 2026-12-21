@@ -9,7 +9,7 @@ Naranhi lets you write and edit English contracts on one side and Korean transla
 - **Side-by-Side Dual Workspace (`bilingual_split`)**: Edit the active language with a full Word-compatible layout while viewing the aligned partner language side-by-side with live scroll sync and sentence-level highlight sync.
 - **Manual-Trigger LLM Translation (`bilingual-llm`)**:
   - Translate All / Selection / Single Paragraph (`Untranslated` and `Stale` paragraphs; `Manual` human-edited paragraphs are protected from accidental overwrite).
-  - Supports **OpenAI-compatible** endpoints (Azure AI Foundry, OpenAI, vLLM, Ollama, LiteLLM) and **Anthropic** Claude API, with custom corporate CA certificate support (`ca_cert`).
+  - Supports **OpenAI-compatible** HTTP endpoints (Azure AI Foundry, OpenAI, vLLM, Ollama, LiteLLM), **Anthropic** Claude API, and local **CLI providers** (`claude_cli`, `copilot_cli`, `codex_cli`, or custom `cli`), with custom corporate CA certificate support (`ca_cert`).
   - Non-blocking background execution (`"async": true`) with SQLite translation cache (`cache.sqlite`, storing hashes + results only, never raw source text) and numeric/glossary validation warnings.
 - **Glossary & Dual-Language AI Edit (`bilingual-core`)**:
   - Global (`glossary.sqlite`) and per-document terminology rules with automatic 3x correction suggestions.

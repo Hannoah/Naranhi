@@ -49,6 +49,7 @@ pub struct BilingualState {
     pub sync_selection: bool,
     pub show_sent_ids: bool,
     pub active_provider: String,
+    pub available_providers: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pub provider_override: Option<Arc<dyn bilingual_llm::Provider>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -74,6 +75,7 @@ impl BilingualState {
             sync_selection: true,
             show_sent_ids: false,
             active_provider: String::new(),
+            available_providers: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             provider_override: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -116,6 +118,16 @@ impl BilingualState {
     pub fn attach_default_stores(&mut self) {
         if cfg!(test) {
             return;
+        }
+        if let Some(cfg_path) = bilingual_llm::AppConfig::default_config_path()
+            && cfg_path.exists()
+            && let Ok(cfg) = bilingual_llm::AppConfig::load_from_path(&cfg_path)
+        {
+            self.available_providers = cfg.provider_names();
+            if self.active_provider.is_empty() {
+                self.active_provider =
+                    if !cfg.routing.full.is_empty() { cfg.routing.full } else { self.available_providers.first().cloned().unwrap_or_default() };
+            }
         }
         let Some(dir) = bilingual_llm::AppConfig::default_data_dir() else {
             return;

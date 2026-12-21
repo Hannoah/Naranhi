@@ -331,3 +331,139 @@ impl Provider for MockProvider {
         self.internal
     }
 }
+
+/// CLI-backed LLM provider (Claude Code `claude`, GitHub Copilot `copilot`, OpenAI `codex`, or custom command).
+pub struct CliProvider {
+    name: String,
+    command: String,
+    args: Vec<String>,
+    model: String,
+    internal: bool,
+    timeout_secs: u64,
+    caps: Caps,
+}
+
+impl CliProvider {
+    pub fn new(name: impl Into<String>, command: impl Into<String>, args: Vec<String>, model: impl Into<String>, caps: Caps) -> Self {
+        Self { name: name.into(), command: command.into(), args, model: model.into(), internal: false, timeout_secs: 120, caps }
+    }
+
+    pub fn claude_cli(name: impl Into<String>, command: &str, model: &str, caps: Caps) -> Self {
+        let cmd = if command.trim().is_empty() { "claude" } else { command.trim() };
+        let mut args = vec!["-p".to_string(), "--output-format".to_string(), "text".to_string()];
+        if !model.trim().is_empty() {
+            args.push("--model".to_string());
+            args.push(model.trim().to_string());
+        }
+        let m = if model.trim().is_empty() { "claude-cli" } else { model.trim() };
+        Self::new(name, cmd, args, m, caps)
+    }
+
+    pub fn copilot_cli(name: impl Into<String>, command: &str, model: &str, caps: Caps) -> Self {
+        let cmd = if command.trim().is_empty() { "copilot" } else { command.trim() };
+        let mut args = vec!["-s".to_string(), "-p".to_string(), "-".to_string()];
+        if !model.trim().is_empty() {
+            args.push("--model".to_string());
+            args.push(model.trim().to_string());
+        }
+        let m = if model.trim().is_empty() { "copilot-cli" } else { model.trim() };
+        Self::new(name, cmd, args, m, caps)
+    }
+
+    pub fn codex_cli(name: impl Into<String>, command: &str, model: &str, caps: Caps) -> Self {
+        let cmd = if command.trim().is_empty() { "codex" } else { command.trim() };
+        let mut args = vec!["exec".to_string(), "-".to_string()];
+        if !model.trim().is_empty() {
+            args.push("--model".to_string());
+            args.push(model.trim().to_string());
+        }
+        let m = if model.trim().is_empty() { "codex-cli" } else { model.trim() };
+        Self::new(name, cmd, args, m, caps)
+    }
+
+    pub fn with_internal(mut self, internal: bool) -> Self {
+        self.internal = internal;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = timeout_secs.max(1);
+        self
+    }
+}
+
+#[async_trait]
+impl Provider for CliProvider {
+    async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
+        let command = self.command.clone();
+        let args = self.args.clone();
+        let model = self.model.clone();
+        let timeout_secs = self.timeout_secs;
+        let prompt = format!("{}\n\n{}\n\nRespond with valid JSON only.", req.system, req.user);
+
+        let handle = tokio::task::spawn_blocking(move || run_cli_command(&command, &args, &prompt));
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), handle)
+            .await
+            .map_err(|_| LlmError::Timeout(timeout_secs))?
+            .map_err(|e| LlmError::Http(format!("CLI task join error: {e}")))??;
+
+        Ok(ChatResponse { content: output, model })
+    }
+
+    fn caps(&self) -> Caps {
+        self.caps.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn is_internal(&self) -> bool {
+        self.internal
+    }
+}
+
+fn run_cli_command(command: &str, args: &[String], prompt: &str) -> Result<String, LlmError> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(command).args(args).creation_flags(CREATE_NO_WINDOW);
+            c
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut c = Command::new(command);
+            c.args(args);
+            c
+        }
+    };
+
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| LlmError::Http(format!("failed to spawn '{command}': {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(prompt.as_bytes()).map_err(|e| LlmError::Http(format!("failed to write prompt to '{command}': {e}")))?;
+    }
+
+    let output = child.wait_with_output().map_err(|e| LlmError::Http(format!("failed waiting for '{command}': {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() { String::from_utf8_lossy(&output.stdout).trim().to_string() } else { stderr };
+        return Err(LlmError::Http(format!("CLI '{command}' exited with {}: {detail}", output.status)));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
