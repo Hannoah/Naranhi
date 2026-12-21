@@ -567,7 +567,7 @@ name = "bilingual-io"
 version = "0.21.0"
 dependencies = [
  "bilingual-core",
- "quick-xml 0.41.0",
+ "quick-xml 0.42.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -9672,7 +9672,7 @@ dependencies = [
  "craft-tiff",
  "craft-xml",
  "png 0.18.1",
- "quick-xml 0.41.0",
+ "quick-xml 0.42.0",
  "rayon",
  "serde",
  "serde_json",
