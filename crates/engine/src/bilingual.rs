@@ -386,6 +386,58 @@ fn find_flat_index_in_blocks(blocks: &Blocks, target: &[u32], path_buf: &mut Vec
     None
 }
 
+/// Return `(start_para_idx, end_para_idx)` inclusive for the active body selection.
+pub fn active_para_range(doc: &Document, sel: &Selection) -> Option<(usize, usize)> {
+    if sel.focus.story != StoryRef::Body {
+        return None;
+    }
+    let focus_idx = flat_para_index(doc, &sel.focus)?;
+    let anchor_idx = if sel.anchor.story == StoryRef::Body { flat_para_index(doc, &sel.anchor).unwrap_or(focus_idx) } else { focus_idx };
+    Some((anchor_idx.min(focus_idx), anchor_idx.max(focus_idx)))
+}
+
+/// Resolve deterministic flat paragraph index `target_idx` back to `(Path, plain_text_len)` in `doc.body`.
+pub fn para_path_at(doc: &Document, target_idx: usize) -> Option<(wordcraft_doc::Path, usize)> {
+    let mut cursor = 0usize;
+    let mut path_buf = Vec::new();
+    find_path_at_in_blocks(&doc.body, target_idx, &mut path_buf, &mut cursor)
+}
+
+fn find_path_at_in_blocks(blocks: &Blocks, target_idx: usize, path_buf: &mut Vec<u32>, cursor: &mut usize) -> Option<(wordcraft_doc::Path, usize)> {
+    for (bi, b) in blocks.iter().enumerate() {
+        path_buf.push(bi as u32);
+        match b.as_ref() {
+            Block::Para(p) => {
+                if *cursor == target_idx {
+                    let path = wordcraft_doc::Path(path_buf.clone());
+                    let len = p.text.len();
+                    path_buf.pop();
+                    return Some((path, len));
+                }
+                *cursor += 1;
+            }
+            Block::Table(t) => {
+                for (ri, row) in t.rows.iter().enumerate() {
+                    path_buf.push(ri as u32);
+                    for (ci, cell) in row.cells.iter().enumerate() {
+                        path_buf.push(ci as u32);
+                        if let Some(found) = find_path_at_in_blocks(&cell.blocks, target_idx, path_buf, cursor) {
+                            path_buf.pop();
+                            path_buf.pop();
+                            path_buf.pop();
+                            return Some(found);
+                        }
+                        path_buf.pop();
+                    }
+                    path_buf.pop();
+                }
+            }
+        }
+        path_buf.pop();
+    }
+    None
+}
+
 /// Return `(flat_para_index, body_byte_range)` for the active paragraph selection,
 /// stripping leading clause prefixes and inline `OBJ` placeholders so offsets match `Side::text`.
 pub fn active_para_selection(doc: &Document, sel: &Selection, active_lang: Lang) -> Option<(usize, Range<usize>)> {

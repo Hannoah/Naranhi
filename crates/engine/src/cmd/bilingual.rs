@@ -1367,4 +1367,18 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn active_para_range_and_para_path_at_roundtrip() {
+        let s = sample_session();
+        let (p0, _) = crate::bilingual::para_path_at(&s.doc, 0).expect("para 0");
+        let (p2, p2_len) = crate::bilingual::para_path_at(&s.doc, 2).expect("para 2");
+        let sel = crate::doc_state::Selection {
+            anchor: wordcraft_doc::Pos::new(wordcraft_doc::StoryRef::Body, p2.clone(), p2_len),
+            focus: wordcraft_doc::Pos::new(wordcraft_doc::StoryRef::Body, p0.clone(), 0),
+        };
+        assert_eq!(crate::bilingual::active_para_range(&s.doc, &sel), Some((0, 2)));
+        assert_eq!(crate::bilingual::flat_para_index(&s.doc, &sel.focus), Some(0));
+        assert_eq!(crate::bilingual::flat_para_index(&s.doc, &sel.anchor), Some(2));
+    }
 }

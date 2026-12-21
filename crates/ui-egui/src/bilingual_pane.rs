@@ -10,40 +10,46 @@ use crate::WordApp;
 /// Cached rasterized A4 pages of `partner_doc` rendered via `wordcraft_layout` + `wordcraft_render`.
 pub(crate) struct PartnerPageCache {
     rev: u64,
-    width_bucket: u32,
+    scale_key: u32,
     dpi_key: u32,
     layout_cache: wordcraft_layout::LayoutCache,
+    pub(crate) layout: Option<std::sync::Arc<wordcraft_layout::DocLayout>>,
     pub(crate) textures: Vec<(egui::TextureHandle, egui::Vec2)>,
 }
 
 impl Default for PartnerPageCache {
     fn default() -> Self {
-        Self { rev: 0, width_bucket: 0, dpi_key: 0, layout_cache: wordcraft_layout::LayoutCache::new(), textures: Vec::new() }
+        Self { rev: 0, scale_key: 0, dpi_key: 0, layout_cache: wordcraft_layout::LayoutCache::new(), layout: None, textures: Vec::new() }
     }
 }
 
 impl PartnerPageCache {
-    pub(crate) fn ensure(&mut self, ctx: &egui::Context, doc: &wordcraft_doc::Document, rev: u64, avail_w: f32) {
-        let width_bucket = ((avail_w.max(180.0) as u32) / 16) * 16;
+    pub(crate) fn ensure(&mut self, ctx: &egui::Context, doc: &wordcraft_doc::Document, rev: u64, page_scale: f32) {
+        let page_scale = page_scale.clamp(0.15, 6.0);
+        let scale_key = (page_scale * 100.0).round() as u32;
         let dpi = ctx.pixels_per_point();
         let dpi_key = (dpi * 100.0).round() as u32;
-        if self.rev == rev && self.width_bucket == width_bucket && self.dpi_key == dpi_key && !self.textures.is_empty() {
+        if self.rev == rev && self.scale_key == scale_key && self.dpi_key == dpi_key && !self.textures.is_empty() && self.layout.is_some() {
             return;
         }
-        let layout = wordcraft_layout::layout(doc, &mut self.layout_cache, &wordcraft_layout::LayoutOptions::default());
-        let target_w = (avail_w - 36.0).max(160.0);
+        if self.rev != rev || self.layout.is_none() {
+            let laid = wordcraft_layout::layout(doc, &mut self.layout_cache, &wordcraft_layout::LayoutOptions::default());
+            self.layout = Some(std::sync::Arc::new(laid));
+        }
+        let Some(layout) = self.layout.as_ref() else {
+            return;
+        };
         let opts = wordcraft_render::RenderOptions::default();
+        let raster_scale = (page_scale * dpi).clamp(0.5, 3.0);
         let mut new_textures = Vec::with_capacity(layout.pages.len());
         for (idx, page) in layout.pages.iter().enumerate() {
-            let fit_scale = (target_w / page.w.max(1.0)).clamp(0.25, 2.0);
-            let raster_scale = (fit_scale * dpi).clamp(0.5, 2.5);
             let img = wordcraft_render::render_page(doc, page, raster_scale, &opts);
             let color_img = egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels);
-            let tex = ctx.load_texture(format!("naranhi_partner_p{idx}_{rev}_{width_bucket}"), color_img, egui::TextureOptions::LINEAR);
-            new_textures.push((tex, egui::vec2(page.w * fit_scale, page.h * fit_scale)));
+            let tex = ctx.load_texture(format!("naranhi_partner_p{idx}_{rev}_{scale_key}"), color_img, egui::TextureOptions::LINEAR);
+            new_textures.push((tex, egui::vec2(page.w * page_scale, page.h * page_scale)));
         }
         self.rev = rev;
-        self.width_bucket = width_bucket;
+        self.scale_key = scale_key;
         self.dpi_key = dpi_key;
         self.textures = new_textures;
     }

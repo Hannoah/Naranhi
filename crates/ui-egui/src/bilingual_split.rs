@@ -3,10 +3,13 @@
 
 use std::collections::BTreeSet;
 
-use bilingual_core::{Lang, ParaId, ParaStatus, ParaWarning, Paragraph, Side};
+use bilingual_core::{Lang, ParaId, ParaStatus, ParaWarning, Paragraph, Side, extract_prefix};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 use serde_json::json;
-use wordcraft_engine::bilingual::{BilingualState, active_para_selection};
+use wordcraft_doc::{Document, Pos, StoryRef};
+use wordcraft_engine::Selection;
+use wordcraft_engine::bilingual::{BilingualState, active_para_range, active_para_selection, para_path_at};
+use wordcraft_layout::DocLayout;
 
 use crate::WordApp;
 use crate::bilingual_pane::{BilingualUiState, render_inline_diff};
@@ -21,6 +24,13 @@ struct SyncContext {
     busy: bool,
 }
 
+struct PartnerViewStyle {
+    desk_bg: Color32,
+    border_col: Color32,
+    highlight_fill: Color32,
+    dark: bool,
+}
+
 /// Render the active WordCraft editor on the left and the aligned partner language page on the right.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     let Some(active_lang) = app.session.bilingual.as_ref().map(|st| st.active_lang) else {
@@ -28,42 +38,64 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
         return;
     };
     let partner_lang = active_lang.other();
-    let active_label = if active_lang == Lang::En { "English (Active Editor)" } else { "한국어 (Active Editor)" };
-    let partner_label = if partner_lang == Lang::En { "English (Aligned Partner)" } else { "한국어 (Aligned Partner)" };
+    let active_title = if active_lang == Lang::En { "English" } else { "한국어" };
+    let partner_title = if partner_lang == Lang::En { "English" } else { "한국어" };
+
+    let mut actions: Vec<(&'static str, serde_json::Value)> = Vec::new();
+    if let Some(st) = app.session.bilingual.as_ref() {
+        let busy = is_job_busy(st);
+        show_shared_toolbar(ui, st, &mut app.bilingual_ui, busy, &mut actions);
+        show_live_banner(ui, st, &mut actions);
+        ui.separator();
+    }
 
     let total_width = ui.available_width();
     let half_width = ((total_width - 12.0) * 0.5).max(220.0);
-    let mut actions: Vec<(&'static str, serde_json::Value)> = Vec::new();
+    let page_scale = app
+        .canvas
+        .shown
+        .pages
+        .first()
+        .map(|p| p.scale as f32)
+        .unwrap_or_else(|| (app.canvas.view.zoom as f32).clamp(0.1, 5.0) * crate::canvas::PX_PER_PT);
+    let left_scroll_y = app.canvas.view.offset.1;
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let style = PartnerViewStyle {
+        desk_bg: craft::ui::style::rgba_color(env.tokens.color.surface.chrome),
+        border_col: craft::ui::style::rgba_color(env.tokens.color.line.divider),
+        highlight_fill: {
+            let base = craft::ui::style::rgba_color(env.tokens.color.accent.solid);
+            let alpha = if app.session.sel.is_collapsed() { 28 } else { 72 };
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
+        },
+        dark: ui.visuals().dark_mode,
+    };
 
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(half_width, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(active_label).strong().small());
-            });
+            show_pane_header(ui, active_title, "Active");
             crate::canvas::show(app, ui);
         });
         ui.separator();
         ui.allocate_ui_with_layout(egui::vec2(half_width, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-            let left_scroll_y = app.canvas.view.offset.1;
-            let left_zoom = app.canvas.view.zoom;
-            let left_total_pt_h: f32 = if app.session.bilingual.as_ref().is_some_and(|s| s.sync_scroll) {
-                app.session.layout().pages.iter().map(|p| p.h + 16.0).sum()
-            } else {
-                0.0
-            };
+            show_pane_header(ui, partner_title, "Partner");
             if let Some(st) = app.session.bilingual.as_ref() {
                 let active_sel = active_para_selection(&app.session.doc, &app.session.sel, active_lang);
                 let busy = is_job_busy(st);
                 let bui = &mut app.bilingual_ui;
-                show_partner_toolbar(ui, partner_label, st, bui, busy, &mut actions);
-                show_live_banner(ui, st, &mut actions);
-
                 if bui.partner_card_mode {
                     let sync_ctx = build_sync_context(active_sel, st, bui, active_lang, partner_lang, busy);
                     show_partner_sheet(bui, ui, &sync_ctx, &st.doc.paragraphs, &mut actions);
                 } else {
-                    let left_scroll_ratio = compute_left_scroll_ratio(st.sync_scroll, left_scroll_y, left_zoom, left_total_pt_h, bui);
-                    show_partner_word_pages(ui, st, bui, left_scroll_ratio, &mut actions);
+                    bui.partner_pages.ensure(ui.ctx(), &st.partner_doc, st.partner_rev, page_scale);
+                    let sel_rects = bui
+                        .partner_pages
+                        .layout
+                        .as_deref()
+                        .map(|layout| compute_partner_selection_rects(&app.session.doc, &app.session.sel, active_lang, st, layout))
+                        .unwrap_or_default();
+                    let scroll_y = next_partner_scroll_y(st.sync_scroll, left_scroll_y, bui);
+                    show_partner_word_pages(ui, bui, page_scale, scroll_y, &sel_rects, &style, &mut actions);
                 }
             }
         });
@@ -74,6 +106,13 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
             app.status(format!("Error: {err}"));
         }
     }
+}
+
+fn show_pane_header(ui: &mut Ui, title: &str, role: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().small());
+        ui.label(RichText::new(role).small().weak());
+    });
 }
 
 fn is_job_busy(st: &BilingualState) -> bool {
@@ -123,24 +162,26 @@ fn build_sync_context(
     SyncContext { partner_lang, show_sent_ids: st.show_sent_ids, scroll_target_id, highlighted_para_id, highlighted_sids, word_fallback, busy }
 }
 
-fn show_partner_toolbar(
+fn show_shared_toolbar(
     ui: &mut Ui,
-    partner_label: &str,
     st: &BilingualState,
     bui: &mut BilingualUiState,
     busy: bool,
     actions: &mut Vec<(&'static str, serde_json::Value)>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(partner_label).strong().small());
         if ui.selectable_label(!bui.partner_card_mode, RichText::new("Page").small()).clicked() {
             bui.partner_card_mode = false;
         }
         if ui.selectable_label(bui.partner_card_mode, RichText::new("Cards").small()).clicked() {
             bui.partner_card_mode = true;
         }
+        ui.separator();
         if ui.add_enabled(!busy, egui::Button::new(RichText::new("Translate All").small())).clicked() {
             actions.push(("bilingual.translate", json!({"all": true, "async": true})));
+        }
+        if ui.add_enabled(!busy, egui::Button::new(RichText::new("Translate Selection").small())).clicked() {
+            actions.push(("bilingual.translateSelection", json!({"async": true})));
         }
         if ui.small_button("Switch Side (Ctrl+Tab)").clicked() {
             actions.push(("bilingual.switchSide", json!({})));
@@ -148,69 +189,163 @@ fn show_partner_toolbar(
         if ui.small_button("Assistant").clicked() {
             actions.push(("bilingual.assistantPane", json!({})));
         }
-        for prov in &st.available_providers {
-            if ui.selectable_label(prov == &st.active_provider, RichText::new(prov).small()).clicked() {
-                actions.push(("bilingual.toggleView", json!({"active_provider": prov})));
+        if !st.available_providers.is_empty() {
+            ui.separator();
+            for prov in &st.available_providers {
+                if ui.selectable_label(prov == &st.active_provider, RichText::new(prov).small()).clicked() {
+                    actions.push(("bilingual.toggleView", json!({"active_provider": prov})));
+                }
             }
         }
     });
 }
 
-fn compute_left_scroll_ratio(sync_scroll: bool, cur_y: f64, zoom: f64, total_pt_h: f32, bui: &mut BilingualUiState) -> Option<f32> {
-    if !sync_scroll {
-        return None;
-    }
-    if (cur_y - bui.last_left_scroll_y).abs() < 0.5 {
+fn next_partner_scroll_y(sync_scroll: bool, cur_y: f64, bui: &mut BilingualUiState) -> Option<f32> {
+    if !sync_scroll || (cur_y - bui.last_left_scroll_y).abs() < 0.5 {
         return None;
     }
     bui.last_left_scroll_y = cur_y;
-    let total_px = f64::from(total_pt_h) * zoom.max(0.1);
-    if total_px <= 1.0 {
-        return Some(0.0);
+    Some(cur_y.max(0.0) as f32)
+}
+
+fn compute_partner_selection_rects(
+    active_doc: &Document,
+    sel: &Selection,
+    active_lang: Lang,
+    st: &BilingualState,
+    partner_layout: &DocLayout,
+) -> Vec<(usize, wordcraft_geom::Rect)> {
+    if !st.sync_selection {
+        return Vec::new();
     }
-    Some((cur_y / total_px).clamp(0.0, 1.0) as f32)
+    let Some((start_idx, end_idx)) = active_para_range(active_doc, sel) else {
+        return Vec::new();
+    };
+    if start_idx == end_idx {
+        let Some((path, para_len)) = para_path_at(&st.partner_doc, start_idx) else {
+            return Vec::new();
+        };
+        let (off_a, off_b) = partner_sentence_offsets(active_doc, sel, active_lang, st, start_idx, para_len);
+        let a = Pos::new(StoryRef::Body, path.clone(), off_a);
+        let b = Pos::new(StoryRef::Body, path, off_b);
+        return partner_layout.selection_rects(&st.partner_doc, &a, &b, 0);
+    }
+    let Some((start_path, _)) = para_path_at(&st.partner_doc, start_idx) else {
+        return Vec::new();
+    };
+    let Some((end_path, end_len)) = para_path_at(&st.partner_doc, end_idx) else {
+        return Vec::new();
+    };
+    let a = Pos::new(StoryRef::Body, start_path, 0);
+    let b = Pos::new(StoryRef::Body, end_path, end_len);
+    partner_layout.selection_rects(&st.partner_doc, &a, &b, 0)
+}
+
+fn partner_sentence_offsets(
+    active_doc: &Document,
+    sel: &Selection,
+    active_lang: Lang,
+    st: &BilingualState,
+    para_idx: usize,
+    para_len: usize,
+) -> (usize, usize) {
+    let Some((_, byte_range)) = active_para_selection(active_doc, sel, active_lang) else {
+        return (0, para_len);
+    };
+    let Some(para) = st.doc.paragraphs.get(para_idx) else {
+        return (0, para_len);
+    };
+    let Some(sync) = st.doc.selection_sync(para.id, active_lang, byte_range) else {
+        return (0, para_len);
+    };
+    if sync.target_sids.is_empty() {
+        return (0, para_len);
+    }
+    let partner_lang = active_lang.other();
+    let partner_side = para.side(partner_lang);
+    let full = partner_side.full_text();
+    let (prefix, _) = extract_prefix(&full, partner_lang);
+    let mut search_from = prefix.len().min(para_len);
+    let mut span: Option<(usize, usize)> = None;
+    for sent in &partner_side.sentences {
+        let Some(rel) = full[search_from..].find(&sent.text) else {
+            continue;
+        };
+        let s_start = search_from + rel;
+        let s_end = (s_start + sent.text.len()).min(para_len);
+        search_from = s_end;
+        if sync.target_sids.iter().any(|sid| sid == &sent.id) {
+            span = Some(match span {
+                Some((a, _)) => (a, s_end),
+                None => (s_start, s_end),
+            });
+        }
+    }
+    span.unwrap_or((0, para_len))
 }
 
 fn show_partner_word_pages(
     ui: &mut Ui,
-    st: &BilingualState,
-    bui: &mut BilingualUiState,
-    left_scroll_ratio: Option<f32>,
+    bui: &BilingualUiState,
+    page_scale: f32,
+    scroll_y: Option<f32>,
+    sel_rects: &[(usize, wordcraft_geom::Rect)],
+    style: &PartnerViewStyle,
     actions: &mut Vec<(&'static str, serde_json::Value)>,
 ) {
-    let dark = ui.visuals().dark_mode;
-    let desk_bg = if dark { Color32::from_rgb(30, 32, 38) } else { Color32::from_rgb(232, 235, 240) };
-    let border_col = if dark { Color32::from_rgb(64, 68, 78) } else { Color32::from_rgb(198, 203, 212) };
-
-    Frame::new().fill(desk_bg).inner_margin(Margin::symmetric(8, 12)).show(ui, |ui| {
-        let avail_w = ui.available_width();
-        bui.partner_pages.ensure(ui.ctx(), &st.partner_doc, st.partner_rev, avail_w);
-        let page_count = bui.partner_pages.textures.len();
-        let est_total_h: f32 = bui.partner_pages.textures.iter().map(|(_, sz)| sz.y + 32.0).sum();
+    Frame::new().fill(style.desk_bg).inner_margin(Margin::symmetric(8, 12)).show(ui, |ui| {
+        let est_total_h: f32 = bui.partner_pages.textures.iter().map(|(_, sz)| sz.y + 16.0).sum();
         let scrollable_h = (est_total_h - ui.available_height()).max(0.0);
-        let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(ratio) = left_scroll_ratio {
-            scroll = scroll.vertical_scroll_offset(ratio * scrollable_h);
+        let mut scroll = ScrollArea::both().auto_shrink([false, false]);
+        if let Some(offset_y) = scroll_y {
+            scroll = scroll.vertical_scroll_offset(offset_y.clamp(0.0, scrollable_h));
         }
         scroll.show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 for (idx, (tex, size)) in bui.partner_pages.textures.iter().enumerate() {
-                    Frame::new()
+                    let page_resp = Frame::new()
                         .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0, border_col))
-                        .shadow(egui::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 32 }) })
+                        .stroke(Stroke::new(1.0, style.border_col))
+                        .shadow(egui::Shadow {
+                            offset: [0, 2],
+                            blur: 8,
+                            spread: 0,
+                            color: Color32::from_black_alpha(if style.dark { 90 } else { 32 }),
+                        })
                         .show(ui, |ui| {
                             let img = egui::Image::from_texture((tex.id(), *size)).sense(egui::Sense::click());
-                            if ui.add(img).on_hover_text("Double-click to edit this side").double_clicked() {
+                            let resp = ui.add(img).on_hover_text("Double-click to edit this side");
+                            if resp.double_clicked() {
                                 actions.push(("bilingual.switchSide", json!({})));
                             }
-                        });
-                    ui.label(RichText::new(format!("Page {} / {page_count}", idx + 1)).small().color(Color32::GRAY));
-                    ui.add_space(12.0);
+                            resp
+                        })
+                        .inner;
+                    paint_partner_selection(ui, page_resp.rect.min, page_scale, idx, sel_rects, style.highlight_fill);
+                    ui.add_space(16.0);
                 }
             });
         });
     });
+}
+
+fn paint_partner_selection(
+    ui: &Ui,
+    origin: egui::Pos2,
+    page_scale: f32,
+    page_idx: usize,
+    sel_rects: &[(usize, wordcraft_geom::Rect)],
+    fill: Color32,
+) {
+    let painter = ui.painter();
+    for (p_idx, r) in sel_rects {
+        if *p_idx != page_idx {
+            continue;
+        }
+        let min = origin + egui::vec2(r.x * page_scale, r.y * page_scale);
+        let max = origin + egui::vec2((r.x + r.w) * page_scale, (r.y + r.h) * page_scale);
+        painter.rect_filled(egui::Rect::from_min_max(min, max), 1.0, fill);
+    }
 }
 
 fn show_live_banner(ui: &mut Ui, st: &BilingualState, actions: &mut Vec<(&'static str, serde_json::Value)>) {
