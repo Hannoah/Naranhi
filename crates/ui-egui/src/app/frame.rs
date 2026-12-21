@@ -142,6 +142,8 @@ impl WordApp {
                 panes::show(app, ui, |ui, _cx, app| {
                     if app.session.md_source.is_some() {
                         crate::md_source::show(app, ui);
+                    } else if app.session.bilingual.is_some() {
+                        crate::bilingual_split::show(app, ui);
                     } else {
                         canvas::show(app, ui);
                     }
@@ -206,6 +208,27 @@ impl WordApp {
     pub(super) fn show_overlays(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, regions: &ShellRegions) {
         let window = self.windows.shown();
         let moved = |app: &WordApp| app.windows.shown() != window;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(job_res) = self.session.poll_bilingual_job() {
+            match job_res {
+                Ok(val) => {
+                    let msg = match val.get("kind").and_then(|v| v.as_str()) {
+                        Some("translate") => {
+                            format!("Translated {} paragraph(s) ({} cached, {} failed)", val["translated"], val["cached"], val["failed"])
+                        }
+                        Some("edit") => format!("Staged AI edit for {} paragraph(s)", val["staged"]),
+                        _ => "Bilingual job finished".to_string(),
+                    };
+                    self.status(msg);
+                }
+                Err(e) => {
+                    self.post_status(format!("Translation error: {e}"), STATUS_MS, Tone::Bad);
+                }
+            }
+            ctx.request_repaint();
+        } else if self.session.bilingual.as_ref().is_some_and(|b| b.active_job.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
         crate::font_download::tick(self);
         zotero::show_question(self);
         // PLAN: assumed `updates_ui::run(app: &mut WordApp)` (shell-w13, sh.A20) opens the updater's dialogs on the host.

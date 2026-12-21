@@ -1,0 +1,333 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::error::LlmError;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Caps {
+    pub json_mode: bool,
+    pub max_context_tokens: usize,
+    pub max_concurrency: usize,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self { json_mode: true, max_context_tokens: 16_000, max_concurrency: 4 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatRequest {
+    pub system: String,
+    pub user: String,
+    pub temperature: f32,
+    pub json_mode: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatResponse {
+    pub content: String,
+    pub model: String,
+}
+
+#[async_trait]
+pub trait Provider: Send + Sync {
+    async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError>;
+    fn caps(&self) -> Caps;
+    fn name(&self) -> &str;
+    fn model(&self) -> &str;
+    fn is_internal(&self) -> bool;
+}
+
+fn build_http_client(timeout_secs: u64, ca_cert_path: Option<&str>) -> Result<reqwest::Client, LlmError> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs.max(1)));
+    if let Some(path) = ca_cert_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let pem = std::fs::read(Path::new(path)).map_err(|e| LlmError::Config(format!("failed to read ca_cert '{path}': {e}")))?;
+        let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| LlmError::Config(format!("invalid PEM ca_cert '{path}': {e}")))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().map_err(|e| LlmError::Http(e.to_string()))
+}
+
+/// OpenAI-compatible Chat Completions provider (Azure AI Foundry, OpenAI, vLLM, Ollama, LiteLLM).
+pub struct OpenAiCompatibleProvider {
+    name: String,
+    endpoint: String,
+    model: String,
+    api_key: String,
+    ca_cert_path: Option<String>,
+    internal: bool,
+    timeout_secs: u64,
+    caps: Caps,
+    client: reqwest::Client,
+}
+
+impl OpenAiCompatibleProvider {
+    pub fn new(
+        name: impl Into<String>,
+        base_url: &str,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        ca_cert_path: Option<&str>,
+        caps: Caps,
+    ) -> Result<Self, LlmError> {
+        let base = base_url.trim_end_matches('/');
+        let endpoint = if base.ends_with("/chat/completions") { base.to_string() } else { format!("{base}/chat/completions") };
+        let timeout_secs = 60;
+        let ca_owned = ca_cert_path.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let client = build_http_client(timeout_secs, ca_owned.as_deref())?;
+        Ok(Self {
+            name: name.into(),
+            endpoint,
+            model: model.into(),
+            api_key: api_key.into(),
+            ca_cert_path: ca_owned,
+            internal: false,
+            timeout_secs,
+            caps,
+            client,
+        })
+    }
+
+    pub fn with_internal(mut self, internal: bool) -> Self {
+        self.internal = internal;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout_secs: u64) -> Result<Self, LlmError> {
+        self.timeout_secs = timeout_secs.max(1);
+        self.client = build_http_client(self.timeout_secs, self.ca_cert_path.as_deref())?;
+        Ok(self)
+    }
+}
+
+#[async_trait]
+impl Provider for OpenAiCompatibleProvider {
+    async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
+        let mut body = json!({
+            "model": self.model,
+            "temperature": 0.0,
+            "messages": [
+                { "role": "system", "content": req.system },
+                { "role": "user", "content": req.user }
+            ]
+        });
+        if req.json_mode && self.caps.json_mode {
+            body["response_format"] = json!({ "type": "json_object" });
+        }
+
+        let mut request = self.client.post(&self.endpoint).json(&body);
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+
+        let resp =
+            request.send().await.map_err(|e| if e.is_timeout() { LlmError::Timeout(self.timeout_secs) } else { LlmError::Http(e.to_string()) })?;
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(LlmError::Auth(format!("HTTP {status} from {}", self.name)));
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(LlmError::Http(format!("HTTP {status}: {text}")));
+        }
+
+        let payload: serde_json::Value = resp.json().await.map_err(|e| LlmError::Parse(e.to_string()))?;
+        let content = payload
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| LlmError::Parse("missing choices[0].message.content".to_string()))?;
+        let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or(&self.model).to_string();
+        Ok(ChatResponse { content: content.to_string(), model })
+    }
+
+    fn caps(&self) -> Caps {
+        self.caps.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn is_internal(&self) -> bool {
+        self.internal
+    }
+}
+
+/// Anthropic Claude Messages API provider.
+pub struct AnthropicProvider {
+    name: String,
+    endpoint: String,
+    model: String,
+    api_key: String,
+    internal: bool,
+    timeout_secs: u64,
+    caps: Caps,
+    client: reqwest::Client,
+}
+
+impl AnthropicProvider {
+    pub fn new(
+        name: impl Into<String>,
+        base_url: &str,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        ca_cert_path: Option<&str>,
+        caps: Caps,
+    ) -> Result<Self, LlmError> {
+        let base = base_url.trim_end_matches('/');
+        let endpoint = if base.ends_with("/v1/messages") { base.to_string() } else { format!("{base}/v1/messages") };
+        let timeout_secs = 60;
+        let client = build_http_client(timeout_secs, ca_cert_path)?;
+        Ok(Self { name: name.into(), endpoint, model: model.into(), api_key: api_key.into(), internal: false, timeout_secs, caps, client })
+    }
+
+    pub fn with_internal(mut self, internal: bool) -> Self {
+        self.internal = internal;
+        self
+    }
+}
+
+#[async_trait]
+impl Provider for AnthropicProvider {
+    async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
+        let body = json!({
+            "model": self.model,
+            "max_tokens": 4096,
+            "temperature": 0.0,
+            "system": req.system,
+            "messages": [
+                { "role": "user", "content": req.user }
+            ]
+        });
+        let resp = self
+            .client
+            .post(&self.endpoint)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| if e.is_timeout() { LlmError::Timeout(self.timeout_secs) } else { LlmError::Http(e.to_string()) })?;
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(LlmError::Auth(format!("HTTP {status} from {}", self.name)));
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(LlmError::Http(format!("HTTP {status}: {text}")));
+        }
+
+        let payload: serde_json::Value = resp.json().await.map_err(|e| LlmError::Parse(e.to_string()))?;
+        let content =
+            payload.pointer("/content/0/text").and_then(|v| v.as_str()).ok_or_else(|| LlmError::Parse("missing content[0].text".to_string()))?;
+        let model = payload.get("model").and_then(|v| v.as_str()).unwrap_or(&self.model).to_string();
+        Ok(ChatResponse { content: content.to_string(), model })
+    }
+
+    fn caps(&self) -> Caps {
+        self.caps.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn is_internal(&self) -> bool {
+        self.internal
+    }
+}
+
+/// Deterministic mock provider for offline unit tests and integration verification.
+pub struct MockProvider {
+    name: String,
+    model: String,
+    internal: bool,
+    caps: Caps,
+    responses: Mutex<VecDeque<Result<String, String>>>,
+    calls: Mutex<Vec<ChatRequest>>,
+}
+
+impl MockProvider {
+    pub fn new(name: impl Into<String>, model: impl Into<String>, internal: bool) -> Self {
+        Self {
+            name: name.into(),
+            model: model.into(),
+            internal,
+            caps: Caps::default(),
+            responses: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn push_json(&self, content: impl Into<String>) {
+        if let Ok(mut q) = self.responses.lock() {
+            q.push_back(Ok(content.into()));
+        }
+    }
+
+    pub fn push_error(&self, err: impl Into<String>) {
+        if let Ok(mut q) = self.responses.lock() {
+            q.push_back(Err(err.into()));
+        }
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    pub fn recorded_requests(&self) -> Vec<ChatRequest> {
+        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl Provider for MockProvider {
+    async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
+        if let Ok(mut c) = self.calls.lock() {
+            c.push(req);
+        }
+        let next = self.responses.lock().map_err(|_| LlmError::Http("mock mutex poisoned".to_string()))?.pop_front();
+        match next {
+            Some(Ok(content)) => Ok(ChatResponse { content, model: self.model.clone() }),
+            Some(Err(e)) => Err(LlmError::Http(e)),
+            None => Err(LlmError::Http("mock provider queue empty".to_string())),
+        }
+    }
+
+    fn caps(&self) -> Caps {
+        self.caps.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn is_internal(&self) -> bool {
+        self.internal
+    }
+}

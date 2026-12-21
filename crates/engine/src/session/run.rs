@@ -110,6 +110,9 @@ impl Session {
         }
         if result.is_ok() {
             self.settle_carried(carried_before);
+            if self.bilingual.is_some() && !id.starts_with("bilingual.") && self.registry.get(id).is_some_and(|spec| spec.mutates) {
+                self.sync_bilingual_from_active_doc();
+            }
         } else if self.document_id == document_before {
             (self.pending, self.pending_at) = waiting_before;
         }

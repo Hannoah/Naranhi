@@ -6,6 +6,7 @@
 //! CLI, the JSON control channel and the MCP server all call [`Session::run`].
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod bilingual;
 pub mod catalog;
 pub mod cmd;
 pub mod custom_dict;
@@ -35,6 +36,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+pub use bilingual::{BilingualSnapshot, BilingualState};
 pub use io::Password;
 pub use locale::{set_bookmark_error, set_reference_error, system_locale};
 pub use ribbon::RibbonLayout;

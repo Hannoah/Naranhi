@@ -116,6 +116,10 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> (egui::Rect, f32) {
     if app.session.doc.settings.track_changes {
         Text::new(tl!("Track Changes: On").to_string()).show(ui);
     }
+    if let Some(bi) = app.session.bilingual.as_ref() {
+        let c = bi.doc.counts();
+        Text::new(format!("EN/KR  Stale:{} · Protected:{} · Untranslated:{}  [_EN/_KR]", c.stale, c.manual, c.untranslated)).show(ui);
+    }
     missing_fonts(app, ui);
     if app.session.prefs.overtype && item(ui, tl!("Overtype").to_string(), Some(tl!("Click to switch back to inserting").to_string())).clicked() {
         let _ = app.run("text.overtype", json!({"value": false}));

@@ -16,7 +16,7 @@ pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
 
 /// WordCraft as the host and the theme pins know it. [`UPDATE_APP`] stays beside it: the updater
 /// takes that type, which carries the icon and accent this one has no place for.
-pub const APP: craft::host::AppInfo = craft::host::AppInfo { id: "wordcraft", name: "WordCraft", version: env!("CARGO_PKG_VERSION") };
+pub const APP: craft::host::AppInfo = craft::host::AppInfo { id: "naranhi", name: "Naranhi", version: env!("CARGO_PKG_VERSION") };
 
 /// An English UI string in the current interface language ([`i18n::t`]).
 #[macro_export]
@@ -29,6 +29,8 @@ macro_rules! tl {
 pub mod a11y;
 pub mod a11y_pane;
 pub mod backstage;
+pub mod bilingual_pane;
+pub mod bilingual_split;
 pub mod canvas;
 pub mod caret_glide;
 pub mod chrome;
@@ -466,6 +468,8 @@ pub struct WordApp {
     pub(crate) restrict: restrict_pane::RestrictPane,
     /// The language-aware spelling and grammar task pane.
     pub spelling_review: Option<proofing_pane::SpellingForm>,
+    /// Transient UI state for the Translation Assistant pane and partner inline editor.
+    pub(crate) bilingual_ui: bilingual_pane::BilingualUiState,
     /// The status bar's message, until its `until` passes.
     pub(crate) status: Option<Status>,
     /// The latest formatting shortcut announcement for the active window.

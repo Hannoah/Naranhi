@@ -89,6 +89,7 @@ impl Session {
             widened,
             edit_marks,
             go_back_step,
+            bilingual,
         } = DocState::new(doc, 1, ViewState::default());
         Session {
             doc,
@@ -196,6 +197,7 @@ impl Session {
             others: Vec::new(),
             order: vec![document_id],
             untitled_count: 1,
+            bilingual,
         }
     }
 }

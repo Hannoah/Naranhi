@@ -15,9 +15,9 @@ test_threads = 4
 [workspace.package]
 version = "0.21.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 rust-version = "1.95"
-repository = "https://github.com/storytold/wordcraft"
+repository = "https://github.com/Hannoah/Naranhi"
 
 [workspace.dependencies]
 # internal
@@ -47,6 +47,9 @@ wordcraft-zotero = { path = "crates/zotero" }
 wordcraft-control-key = { path = "crates/control-key" }
 wordcraft-ui-egui = { path = "crates/ui-egui" }
 wordcraft-validate = { path = "crates/validate" }
+bilingual-core = { path = "crates/bilingual-core" }
+bilingual-llm = { path = "crates/bilingual-llm" }
+bilingual-io = { path = "crates/bilingual-io" }
 craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0", default-features = false }
 craft-ui-test-kit = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
@@ -77,6 +80,15 @@ unicode-linebreak = "0.1"
 unicode-script = "0.5"
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "unicode"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+similar = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+async-trait = "0.1"
+tracing = "0.1"
+toml = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+keyring = { version = "3", features = ["windows-native"] }
 
 # text / rendering / formats
 skrifa = "0.47"

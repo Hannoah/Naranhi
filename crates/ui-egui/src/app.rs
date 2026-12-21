@@ -164,6 +164,7 @@ impl WordApp {
             canvas,
             restrict,
             spelling_review,
+            bilingual_ui: Default::default(),
             status,
             announcement,
             previews,

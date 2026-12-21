@@ -216,6 +216,7 @@ impl WordApp {
             canvas,
             restrict,
             spelling_review,
+            bilingual_ui: _,
             status,
             announcement,
             previews,

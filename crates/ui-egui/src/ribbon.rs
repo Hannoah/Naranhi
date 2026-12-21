@@ -31,6 +31,7 @@ mod review;
 mod shape;
 mod table;
 mod tabs;
+mod translate;
 mod underline;
 mod view;
 
@@ -235,6 +236,7 @@ fn tab_body(row: &mut RibbonRow<'_>, app: &mut WordApp, tab: &str) {
         "References" => references(row, app),
         "Mailings" => mailings(row, app),
         "Review" => review(row, app),
+        "Translate" => translate::translate(row, app),
         "View" => view(row, app),
         "Developer" => developer(row, app),
         "Citations" => zotero(row, app),

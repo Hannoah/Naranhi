@@ -1,0 +1,18 @@
+[package]
+name = "bilingual-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bilingual EN/KR contract editor core model: paragraph/sentence alignment, state machine, splitter, glossary, validation, diff"
+
+[lints]
+workspace = true
+
+[dependencies]
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+similar = { workspace = true }
+thiserror = { workspace = true }
+unicode-segmentation = { workspace = true }
+uuid = { workspace = true }

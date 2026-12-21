@@ -39,11 +39,12 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         } else {
             tl!("Not saved")
         };
-        Title::new(format!("{} — {state}", craft::i18n::file_name(&app.title_stem(), super::interface_direction())))
+        let pair_suffix = if app.session.bilingual.is_some() { " (_EN / _KR)" } else { "" };
+        Title::new(format!("{}{pair_suffix} — {state}", craft::i18n::file_name(&app.title_stem(), super::interface_direction())))
             .action(tl!("Rename Document").to_string())
     } else {
         // No document open (#1129): the app's name alone.
-        Title::new("WordCraft")
+        Title::new("Naranhi")
     };
     // The controls at the end give way in a narrow window (#5886): the step that fits the room the leading controls
     // left in the last pass.

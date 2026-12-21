@@ -40,6 +40,7 @@ impl Session {
             edit_before: Some(self.sel.clone()),
             edit_after: None,
             replaces_body: false,
+            bilingual: self.bilingual.as_ref().map(crate::bilingual::BilingualState::snapshot),
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -98,6 +99,7 @@ impl Session {
             pending_at: self.pending_at.clone(),
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
+            bilingual: self.bilingual.as_ref().map(crate::bilingual::BilingualState::snapshot),
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -305,6 +307,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            bilingual: self.swap_bilingual(u.bilingual),
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -342,6 +345,7 @@ impl Session {
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
+            bilingual: self.swap_bilingual(u.bilingual),
         };
         if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
             self.find.clear_results();
@@ -362,6 +366,14 @@ impl Session {
         let m = self.math.as_mut()?;
         let bold = bold.filter(|(at, _)| *at == m.at).map(|(_, b)| b);
         Some((m.at.clone(), std::mem::replace(&mut m.bold, bold)?))
+    }
+
+    fn swap_bilingual(&mut self, incoming: Option<Arc<crate::bilingual::BilingualSnapshot>>) -> Option<Arc<crate::bilingual::BilingualSnapshot>> {
+        let prev = self.bilingual.as_ref().map(crate::bilingual::BilingualState::snapshot);
+        if let (Some(state), Some(snap)) = (self.bilingual.as_mut(), incoming) {
+            state.restore_snapshot(Arc::unwrap_or_clone(snap));
+        }
+        prev
     }
 
     /// An equation's editing session cannot ride across Undo/Redo: the equation tree, or the

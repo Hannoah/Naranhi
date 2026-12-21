@@ -208,7 +208,107 @@ fn listed_tools() -> Value {
             obj(json!({}), &[]),
             true
         ),
+        tool(
+            "bw_get_paragraphs",
+            "Get bilingual paragraphs",
+            "List aligned bilingual paragraph IDs, English/Korean sentences, links, status, warnings, and pending edits.",
+            with_doc(obj(
+                json!({
+                    "range": {"type": "array", "items": {"type": "integer"}, "description": "Optional [start, end] inclusive paragraph index range"},
+                    "status": s("Optional filter: untranslated, synced, stale, manual, or pending_edit")
+                }),
+                &[]
+            )),
+            true
+        ),
+        tool(
+            "bw_set_text",
+            "Set bilingual paragraph text",
+            "Update one language side of a paragraph. Editing the source marks the opposite side Stale; editing the translation marks it Manual.",
+            with_doc(obj(
+                json!({
+                    "para_id": s("Paragraph UUID"),
+                    "lang": s("Language side: \"en\" or \"ko\""),
+                    "sentences": {"type": "array", "items": {"type": "string"}, "description": "Updated sentence list"},
+                    "text": s("Alternative full paragraph text string")
+                }),
+                &["para_id", "lang"]
+            )),
+            false
+        ),
+        tool(
+            "bw_translate",
+            "Translate bilingual paragraphs",
+            "Run manual-trigger translation on selected paragraph IDs or all untranslated/stale paragraphs (Manual paragraphs are skipped on full translate).",
+            with_doc(obj(
+                json!({
+                    "para_ids": {"type": "array", "items": {"type": "string"}, "description": "Paragraph UUIDs to translate"},
+                    "all": {"type": "boolean", "description": "Translate all untranslated and stale paragraphs"},
+                    "provider": s("Optional provider name override")
+                }),
+                &[]
+            )),
+            false
+        ),
+        tool(
+            "bw_edit",
+            "Propose bilingual AI edit",
+            "Apply an editing instruction across selected paragraphs. Results are staged strictly as PendingEdit for human approval.",
+            with_doc(obj(
+                json!({
+                    "para_ids": {"type": "array", "items": {"type": "string"}, "description": "Paragraph UUIDs to edit"},
+                    "instruction": s("Editing instruction"),
+                    "provider": s("Optional provider name override")
+                }),
+                &["para_ids", "instruction"]
+            )),
+            false
+        ),
+        tool(
+            "bw_list_pending",
+            "List pending bilingual items",
+            "List paragraphs awaiting review/approval (PendingEdit, Stale, or Untranslated) with summary counts.",
+            with_doc(obj(json!({}), &[])),
+            true
+        ),
+        tool(
+            "bw_glossary_get",
+            "Get bilingual glossary",
+            "Read global glossary entries, document glossary entries, and pending glossary suggestions.",
+            with_doc(obj(json!({}), &[])),
+            true
+        ),
+        tool(
+            "bw_glossary_suggest",
+            "Suggest glossary term",
+            "Submit a term pair suggestion for human approval. Agents cannot add directly to the glossary.",
+            with_doc(obj(
+                json!({
+                    "en": s("English term"),
+                    "ko": s("Korean translation"),
+                    "note": s("Optional usage note")
+                }),
+                &["en", "ko"]
+            )),
+            false
+        ),
+        tool(
+            "bw_save",
+            "Save bilingual pair",
+            "Atomically save both _EN.docx and _KR.docx with hidden bookmarks and customXml/biword.xml.",
+            with_doc(obj(
+                json!({
+                    "path": s("Optional base path; defaults to the open pair paths")
+                }),
+                &[]
+            )),
+            false
+        ),
     ])
+}
+
+fn is_agent_forbidden_command(cmd: &str) -> bool {
+    matches!(cmd, "bilingual.approveEdit" | "bilingual.glossaryAdd")
 }
 
 fn exec(b: &mut dyn Backend, id: &str, params: Value, doc: Option<&Value>) -> Result<Value, String> {
@@ -271,6 +371,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
             }
         }
         "execute" => match st("command") {
+            Some(c) if is_agent_forbidden_command(c) => {
+                ToolResult::error(format!("command `{c}` requires human confirmation and cannot be executed by an agent"))
+            }
             Some(c) => wrap(exec(b, c, a.get("params").cloned().unwrap_or(json!({})), doc)),
             None => ToolResult::error("missing `command`"),
         },
@@ -291,6 +394,14 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
             let mut out = Vec::new();
             for c in a.get("commands").and_then(Value::as_array).cloned().unwrap_or_default() {
                 let id = c.get("command").and_then(Value::as_str).unwrap_or("");
+                if is_agent_forbidden_command(id) {
+                    let msg = format!("command `{id}` requires human confirmation and cannot be executed by an agent");
+                    out.push(json!({"command": id, "ok": false, "error": msg}));
+                    if !keep {
+                        return ToolResult { content: vec![json!({"type": "text", "text": Value::Array(out).to_string()})], is_error: true };
+                    }
+                    continue;
+                }
                 let r = exec(b, id, c.get("params").cloned().unwrap_or(json!({})), doc);
                 let failed = r.is_err();
                 out.push(match r {
@@ -366,6 +477,67 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
         "key" => wrap(b.call("ui.key", a.clone())),
         "ui_inspect" => wrap(b.call("ui.inspect", json!({}))),
         "agent_folders" => wrap(b.agent_folders()),
+        "bw_get_paragraphs" => {
+            let mut params = json!({});
+            if let Some(r) = a.get("range") {
+                params["range"] = r.clone();
+            }
+            if let Some(st_val) = a.get("status") {
+                params["status"] = st_val.clone();
+            }
+            wrap(exec(b, "bilingual.getParagraphs", params, doc))
+        }
+        "bw_set_text" => {
+            let mut params = json!({
+                "para_id": st("para_id").unwrap_or(""),
+                "lang": st("lang").unwrap_or("")
+            });
+            if let Some(sents) = a.get("sentences") {
+                params["sentences"] = sents.clone();
+            }
+            if let Some(text) = a.get("text") {
+                params["text"] = text.clone();
+            }
+            wrap(exec(b, "bilingual.setText", params, doc))
+        }
+        "bw_translate" => {
+            let mut params = json!({});
+            for k in ["para_ids", "all", "provider"] {
+                if let Some(v) = a.get(k) {
+                    params[k] = v.clone();
+                }
+            }
+            wrap(exec(b, "bilingual.translate", params, doc))
+        }
+        "bw_edit" => {
+            let mut params = json!({
+                "para_ids": a.get("para_ids").cloned().unwrap_or(json!([])),
+                "instruction": st("instruction").unwrap_or("")
+            });
+            if let Some(prov) = a.get("provider") {
+                params["provider"] = prov.clone();
+            }
+            wrap(exec(b, "bilingual.edit", params, doc))
+        }
+        "bw_list_pending" => wrap(exec(b, "bilingual.listPending", json!({}), doc)),
+        "bw_glossary_get" => wrap(exec(b, "bilingual.glossaryGet", json!({}), doc)),
+        "bw_glossary_suggest" => {
+            let mut params = json!({
+                "en": st("en").unwrap_or(""),
+                "ko": st("ko").unwrap_or("")
+            });
+            if let Some(note) = a.get("note") {
+                params["note"] = note.clone();
+            }
+            wrap(exec(b, "bilingual.glossarySuggest", params, doc))
+        }
+        "bw_save" => {
+            let mut params = json!({});
+            if let Some(path) = a.get("path") {
+                params["path"] = path.clone();
+            }
+            wrap(exec(b, "bilingual.savePair", params, doc))
+        }
         other => ToolResult::error(format!("unknown tool `{other}`")),
     }
 }
@@ -462,5 +634,49 @@ mod tests {
         let schema = &open["inputSchema"];
         assert!(schema["properties"]["password"].is_object(), "the schema offers no password");
         assert_eq!(schema["required"], json!(["path"]), "the password stays optional");
+    }
+
+    #[test]
+    fn bw_tools_are_registered_and_forward_correctly() {
+        let tools = tool_definitions();
+        let list = tools.as_array().expect("tools list");
+        for expected in
+            ["bw_get_paragraphs", "bw_set_text", "bw_translate", "bw_edit", "bw_list_pending", "bw_glossary_get", "bw_glossary_suggest", "bw_save"]
+        {
+            assert!(list.iter().any(|t| t["name"] == expected), "missing MCP tool {expected}");
+        }
+
+        let cases = [
+            ("bw_get_paragraphs", json!({"range": [0, 2], "status": "stale"}), "bilingual.getParagraphs"),
+            ("bw_set_text", json!({"para_id": "abc", "lang": "ko", "sentences": ["안녕"]}), "bilingual.setText"),
+            ("bw_translate", json!({"all": true}), "bilingual.translate"),
+            ("bw_edit", json!({"para_ids": ["abc"], "instruction": "update"}), "bilingual.edit"),
+            ("bw_list_pending", json!({}), "bilingual.listPending"),
+            ("bw_glossary_get", json!({}), "bilingual.glossaryGet"),
+            ("bw_glossary_suggest", json!({"en": "shall", "ko": "하여야 한다"}), "bilingual.glossarySuggest"),
+            ("bw_save", json!({"path": "out.docx"}), "bilingual.savePair"),
+        ];
+        for (tool_name, args, expected_cmd) in cases {
+            let mut b = Recording { seen: None };
+            let res = call_tool(&mut b, tool_name, &args);
+            assert!(!res.is_error, "{tool_name} failed: {res:?}");
+            let (method, payload) = b.seen.expect("backend called");
+            assert_eq!(method, "engine.execute");
+            assert_eq!(payload["command"], json!(expected_cmd));
+        }
+    }
+
+    #[test]
+    fn agents_cannot_approve_pending_edits_or_add_glossary_directly() {
+        for forbidden in ["bilingual.approveEdit", "bilingual.glossaryAdd"] {
+            let mut b = Recording { seen: None };
+            let exec_res = call_tool(&mut b, "execute", &json!({"command": forbidden, "params": {}}));
+            assert!(exec_res.is_error, "execute must refuse {forbidden}");
+            assert!(b.seen.is_none(), "backend must not be called for {forbidden}");
+
+            let batch_res = call_tool(&mut b, "batch", &json!({"commands": [{"command": forbidden, "params": {}}]}));
+            assert!(batch_res.is_error, "batch must refuse {forbidden}");
+            assert!(b.seen.is_none(), "backend must not be called in batch for {forbidden}");
+        }
     }
 }

@@ -415,11 +415,19 @@ fn every_documented_call_passes_the_argument_check() {
         ("key", json!({"key": "B", "shift": true, "alt": true, "cmd": true, "ctrl": true, "command": true})),
         ("ui_inspect", json!({})),
         ("agent_folders", json!({})),
+        ("bw_get_paragraphs", json!({"range": [0, 5], "status": "stale", "doc": 1})),
+        ("bw_set_text", json!({"para_id": "00000000-0000-0000-0000-000000000001", "lang": "ko", "sentences": ["안녕"], "doc": 1})),
+        ("bw_translate", json!({"para_ids": ["00000000-0000-0000-0000-000000000001"], "all": false, "provider": "foundry", "doc": 1})),
+        ("bw_edit", json!({"para_ids": ["00000000-0000-0000-0000-000000000001"], "instruction": "make concise", "provider": "foundry", "doc": 1})),
+        ("bw_list_pending", json!({"doc": 1})),
+        ("bw_glossary_get", json!({"doc": 1})),
+        ("bw_glossary_suggest", json!({"en": "shall", "ko": "하여야 한다", "note": "obligation", "doc": 1})),
+        ("bw_save", json!({"path": "contract.docx", "doc": 1})),
     ] {
         assert_eq!(check_arguments(defs, name, &args), Ok(()), "{name}");
     }
     // Every tool is covered above.
-    assert_eq!(defs.len(), 19);
+    assert_eq!(defs.len(), 27);
 }
 
 /// Hostile and random input never panics or breaks the stream: every reply is one JSON line.

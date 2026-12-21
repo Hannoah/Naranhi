@@ -1,11 +1,11 @@
-WordCraft
-Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.
-Licensed under the MIT License or the Apache License, Version 2.0, at your option
-(LICENSE-MIT, LICENSE-APACHE).
+Naranhi
+Copyright (c) 2026 Naranhi contributors (Hannoah).
+Distributed under the MIT License (LICENSE, LICENSE-MIT).
 
-The ArtCraft name, wordmark and logos in docs/brand/ are trademarks of the ArtCraft Team. They are
-not open source and are not covered by the license above; their terms are in
-docs/brand/LICENSE-brand.txt.
+Naranhi is an independent fork based on WordCraft (https://github.com/storytold/wordcraft)
+by the ArtCraft team and the WordCraft contributors, originally dual-licensed under
+MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). Per docs/brand/LICENSE-brand.txt in the
+upstream repository, all ArtCraft brand marks and logos have been removed from this fork.
 
 Third-party material
 

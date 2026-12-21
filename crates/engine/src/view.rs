@@ -104,6 +104,9 @@ pub struct ViewState {
     /// carries it to the window.
     #[serde(default)]
     pub full_screen: bool,
+    /// Translation Assistant task pane for bilingual EN/KR contracts.
+    #[serde(default)]
+    pub bilingual_pane: bool,
 }
 
 /// Where the Styles pane sits (`view.stylesPaneDock`, #1756).
@@ -216,6 +219,7 @@ impl Default for ViewState {
             outline: Default::default(),
             design_mode: false,
             full_screen: false,
+            bilingual_pane: false,
         }
     }
 }

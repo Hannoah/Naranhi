@@ -238,6 +238,8 @@ pub(super) struct Undo {
     pub(super) edit_after: Option<Selection>,
     /// Whether this step replaced the whole body (`document.setText`).
     pub(super) replaces_body: bool,
+    /// Bilingual EN/KR snapshot captured so approving a dual-language AI edit undoes atomically.
+    pub(super) bilingual: Option<std::sync::Arc<crate::bilingual::BilingualSnapshot>>,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).
