@@ -280,6 +280,10 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if encrypted {
         s.password = password.map(crate::io::Password::new);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !encrypted && p::str(v, "data").is_none() {
+        super::bilingual::try_attach_opened_pair(s, std::path::Path::new(path));
+    }
     Ok(
         json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
     )
@@ -439,6 +443,14 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         && crate::io::file_stamp(&path) != Some(stamp)
     {
         return Err(CmdError::Failed(format!("{} was changed or removed by another program after it was opened or saved here", name())));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !as_copy
+        && s.bilingual.is_some()
+        && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+        && v.get("password").is_none_or(Value::is_null)
+    {
+        return super::bilingual::save_pair_at(s, Some(&path));
     }
     if as_copy && v.get("password").is_some_and(|pw| !pw.is_null()) {
         return Err(CmdError::Params("`password` changes the document's own saves, so it can't come with `copy` (use file.encrypt)".into()));

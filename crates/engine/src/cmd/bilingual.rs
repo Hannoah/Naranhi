@@ -5,14 +5,14 @@
 
 use std::path::Path;
 
-use bilingual_core::{BilingualDoc, GlossaryEntry, GlossarySuggestion, Lang, ParaId, ParaStatus, Paragraph, Scope};
+use bilingual_core::{BilingualDoc, Glossary, GlossaryEntry, GlossarySuggestion, Lang, ParaId, ParaStatus, Paragraph, Scope};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wordcraft_doc::{StoryRef, count_chars};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::bilingual::{BilingualJob, BilingualJobOutcome, BilingualJobProgress};
-use crate::bilingual::{BilingualState, build_empty_mirror, collect_doc_paragraphs};
+use crate::bilingual::{BilingualState, build_empty_mirror, collect_doc_paragraphs, flat_para_index};
 use crate::{CmdError, CmdResult, CommandSpec, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -197,6 +197,46 @@ pub fn specs() -> Vec<CommandSpec> {
             enabled: always,
             run: cmd_assistant_pane,
         },
+        CommandSpec {
+            id: "bilingual.translateSelection",
+            label: "Translate Selected Paragraphs",
+            location: "Translate",
+            shortcut: "Mod+Enter",
+            params: r#"{"async"?: bool, "provider"?: string}"#,
+            mutates: true,
+            enabled: has_bilingual,
+            run: cmd_translate_selection,
+        },
+        CommandSpec {
+            id: "bilingual.clearCache",
+            label: "Clear Translation Cache",
+            location: "Translate › Engine",
+            shortcut: "",
+            params: "{}",
+            mutates: false,
+            enabled: has_bilingual,
+            run: cmd_clear_cache,
+        },
+        CommandSpec {
+            id: "bilingual.glossaryExportCsv",
+            label: "Export Glossary CSV",
+            location: "Translate › Glossary",
+            shortcut: "",
+            params: r#"{"path": string, "scope"?: "all"|"document"|"global"}"#,
+            mutates: false,
+            enabled: has_bilingual,
+            run: cmd_glossary_export_csv,
+        },
+        CommandSpec {
+            id: "bilingual.glossaryImportCsv",
+            label: "Import Glossary CSV",
+            location: "Translate › Glossary",
+            shortcut: "",
+            params: r#"{"path": string, "scope"?: "document"|"global"}"#,
+            mutates: false,
+            enabled: has_bilingual,
+            run: cmd_glossary_import_csv,
+        },
     ]
 }
 
@@ -323,13 +363,44 @@ fn cmd_open_pair(_s: &mut Session, _p: &Value) -> CmdResult {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn cmd_save_pair(s: &mut Session, p: &Value) -> CmdResult {
+pub(crate) fn try_attach_opened_pair(s: &mut Session, path: &Path) -> bool {
+    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("docx")) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(Some(sidecar)) = bilingual_io::read_sidecar(&bytes) else {
+        return false;
+    };
+    let Ok(opened) = bilingual_io::open_pair(path, &bilingual_io::PairSuffixes::default()) else {
+        return false;
+    };
+
+    let active_lang = sidecar.self_lang;
+    let (active_doc, partner_doc, active_path) = match active_lang {
+        Lang::En => (opened.en_doc, opened.ko_doc, opened.en_path.clone()),
+        Lang::Ko => (opened.ko_doc, opened.en_doc, opened.ko_path.clone()),
+    };
+    s.set_document(active_doc);
+    s.path = Some(active_path);
+    let mut state = BilingualState::new(opened.bilingual, partner_doc, active_lang);
+    state.en_path = Some(opened.en_path);
+    state.ko_path = Some(opened.ko_path);
+    state.attach_default_stores();
+    s.bilingual = Some(state);
+    s.view.bilingual_pane = true;
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_pair_at(s: &mut Session, explicit_path: Option<&Path>) -> CmdResult {
     let Some(state) = s.bilingual.as_mut() else {
         return Err(CmdError::Disabled("no bilingual pair is open".into()));
     };
     let suffixes = bilingual_io::PairSuffixes::default();
-    let (en_path, ko_path) = if let Some(raw) = p.get("path").and_then(Value::as_str) {
-        bilingual_io::derive_pair_paths(Path::new(raw), &suffixes)
+    let (en_path, ko_path) = if let Some(raw_p) = explicit_path {
+        bilingual_io::derive_pair_paths(raw_p, &suffixes)
     } else if let (Some(en), Some(ko)) = (state.en_path.clone(), state.ko_path.clone()) {
         (en, ko)
     } else if let Some(existing) = s.path.as_deref() {
@@ -338,8 +409,8 @@ fn cmd_save_pair(s: &mut Session, p: &Value) -> CmdResult {
         return Err(CmdError::Params("missing `path` and no pair path is stored".into()));
     };
 
-    let en_str = en_path.to_string_lossy();
-    let ko_str = ko_path.to_string_lossy();
+    let en_str = en_path.to_string_lossy().into_owned();
+    let ko_str = ko_path.to_string_lossy().into_owned();
     crate::file_access::check_write(&en_str).map_err(CmdError::Failed)?;
     crate::file_access::check_write(&ko_str).map_err(CmdError::Failed)?;
 
@@ -348,14 +419,26 @@ fn cmd_save_pair(s: &mut Session, p: &Value) -> CmdResult {
     let (en_doc, ko_doc) = state.docs_mut(active_doc);
     bilingual_io::save_pair_atomic(en_doc, ko_doc, &bilingual, &en_path, &ko_path).map_err(|e| CmdError::Failed(e.to_string()))?;
 
-    state.en_path = Some(en_path.clone());
-    state.ko_path = Some(ko_path.clone());
+    let active_path = match state.active_lang {
+        Lang::En => en_path.clone(),
+        Lang::Ko => ko_path.clone(),
+    };
+    state.en_path = Some(en_path);
+    state.ko_path = Some(ko_path);
+    s.path = Some(active_path.clone());
     s.dirty = false;
 
     Ok(json!({
+        "saved": true,
+        "path": active_path.to_string_lossy(),
         "en_path": en_str,
         "ko_path": ko_str,
     }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cmd_save_pair(s: &mut Session, p: &Value) -> CmdResult {
+    save_pair_at(s, p.get("path").and_then(Value::as_str).map(Path::new))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -845,6 +928,114 @@ fn cmd_assistant_pane(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({ "open": s.view.bilingual_pane }))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn cmd_translate_selection(s: &mut Session, p: &Value) -> CmdResult {
+    let ids: Vec<String> = {
+        let Some(state) = s.bilingual.as_ref() else {
+            return Err(CmdError::Disabled("no bilingual pair is open".into()));
+        };
+        let a_idx = flat_para_index(&s.doc, &s.sel.anchor);
+        let f_idx = flat_para_index(&s.doc, &s.sel.focus);
+        let (start, end) = match (a_idx, f_idx) {
+            (Some(a), Some(f)) => (a.min(f), a.max(f)),
+            (Some(i), None) | (None, Some(i)) => (i, i),
+            (None, None) => return Err(CmdError::Failed("place the caret in a body paragraph to translate".into())),
+        };
+        (start..=end).filter_map(|i| state.doc.paragraphs.get(i).map(|para| para.id.to_string())).collect()
+    };
+    if ids.is_empty() {
+        return Err(CmdError::Failed("no aligned paragraphs found in selection".into()));
+    }
+    let mut forwarded = json!({ "para_ids": ids });
+    if let Some(a) = p.get("async").and_then(Value::as_bool) {
+        forwarded["async"] = json!(a);
+    }
+    if let Some(prov) = p.get("provider").and_then(Value::as_str) {
+        forwarded["provider"] = json!(prov);
+    }
+    cmd_translate(s, &forwarded)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cmd_translate_selection(_s: &mut Session, _p: &Value) -> CmdResult {
+    Err(CmdError::Disabled("bilingual.translateSelection is not supported on wasm".into()))
+}
+
+fn cmd_clear_cache(s: &mut Session, _p: &Value) -> CmdResult {
+    let Some(state) = s.bilingual.as_mut() else {
+        return Err(CmdError::Disabled("no bilingual pair is open".into()));
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(cache) = state.cache.as_ref()
+        && let Ok(guard) = cache.lock()
+    {
+        guard.clear().map_err(|e| CmdError::Failed(e.to_string()))?;
+    }
+    state.last_banner = Some(("Translation cache cleared".to_string(), false));
+    Ok(json!({ "cleared": true }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cmd_glossary_export_csv(s: &mut Session, p: &Value) -> CmdResult {
+    let raw_path = p.get("path").and_then(Value::as_str).ok_or_else(|| CmdError::Params("missing `path`".into()))?;
+    crate::file_access::check_write(raw_path).map_err(CmdError::Failed)?;
+    let scope = p.get("scope").and_then(Value::as_str).unwrap_or("all");
+    let Some(state) = s.bilingual.as_ref() else {
+        return Err(CmdError::Disabled("no bilingual pair is open".into()));
+    };
+    let glossary = match scope {
+        "document" => Glossary::new(state.doc.doc_glossary.clone()),
+        "global" => state.global_glossary.clone(),
+        _ => Glossary::merged(&state.global_glossary.entries, &state.doc.doc_glossary),
+    };
+    let count = glossary.entries.len();
+    std::fs::write(raw_path, glossary.to_csv()).map_err(|e| CmdError::Failed(e.to_string()))?;
+    Ok(json!({ "exported": count, "path": raw_path }))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cmd_glossary_export_csv(_s: &mut Session, _p: &Value) -> CmdResult {
+    Err(CmdError::Disabled("bilingual.glossaryExportCsv is not supported on wasm".into()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cmd_glossary_import_csv(s: &mut Session, p: &Value) -> CmdResult {
+    let raw_path = p.get("path").and_then(Value::as_str).ok_or_else(|| CmdError::Params("missing `path`".into()))?;
+    crate::file_access::check_read(raw_path).map_err(CmdError::Failed)?;
+    let scope = match p.get("scope").and_then(Value::as_str).unwrap_or("document") {
+        "global" => Scope::Global,
+        _ => Scope::Document,
+    };
+    let csv = std::fs::read_to_string(raw_path).map_err(|e| CmdError::Failed(e.to_string()))?;
+    let parsed = Glossary::from_csv(&csv, scope).map_err(|e| CmdError::Failed(e.to_string()))?;
+    let Some(state) = s.bilingual.as_mut() else {
+        return Err(CmdError::Disabled("no bilingual pair is open".into()));
+    };
+    let mut imported = 0usize;
+    for entry in parsed.entries {
+        let target = match scope {
+            Scope::Global => &mut state.global_glossary.entries,
+            Scope::Document => &mut state.doc.doc_glossary,
+        };
+        if !target.iter().any(|e| e.en == entry.en && e.ko == entry.ko) {
+            target.push(entry.clone());
+            imported += 1;
+            if scope == Scope::Global
+                && let Some(store) = state.glossary_store.as_ref()
+                && let Ok(guard) = store.lock()
+            {
+                let _ = guard.upsert(&entry);
+            }
+        }
+    }
+    Ok(json!({ "imported": imported, "scope": if scope == Scope::Global { "global" } else { "document" } }))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cmd_glossary_import_csv(_s: &mut Session, _p: &Value) -> CmdResult {
+    Err(CmdError::Disabled("bilingual.glossaryImportCsv is not supported on wasm".into()))
+}
+
 fn parse_para_id_list(v: Option<&Value>) -> Result<Vec<ParaId>, CmdError> {
     let Some(arr) = v.and_then(Value::as_array) else {
         return Ok(Vec::new());
@@ -1107,5 +1298,73 @@ mod tests {
         assert_eq!(res["translated"], json!(1));
         assert_eq!(s.bilingual.as_ref().unwrap().doc.paragraphs[0].status, ParaStatus::Synced);
         assert_eq!(s.bilingual.as_ref().unwrap().doc.paragraphs[0].ko.text, "본 계약의 목적.");
+    }
+
+    #[test]
+    fn file_open_and_ctrl_s_auto_pair_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("naranhi_auto_pair_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = sample_session();
+        s.run("bilingual.init", &json!({"lang": "en"})).unwrap();
+        let base_path = dir.join("Master_Agreement.docx");
+
+        let saved = s.run("file.save", &json!({"path": base_path.to_string_lossy()})).unwrap();
+        assert_eq!(saved["saved"], json!(true));
+        let ko_path = saved["ko_path"].as_str().unwrap().to_string();
+        assert!(Path::new(saved["en_path"].as_str().unwrap()).exists());
+        assert!(Path::new(&ko_path).exists());
+
+        let mut s2 = Session::new(Document::new());
+        s2.run("file.open", &json!({"path": ko_path})).unwrap();
+        let bi = s2.bilingual.as_ref().expect("file.open auto-attaches bilingual pair");
+        assert_eq!(bi.active_lang, Lang::Ko);
+        assert_eq!(bi.doc.paragraphs.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translate_selection_and_glossary_csv_and_clear_cache() {
+        let dir = std::env::temp_dir().join(format!("naranhi_csv_cache_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = sample_session();
+        s.run("bilingual.init", &json!({"lang": "en"})).unwrap();
+        let cache = Arc::new(std::sync::Mutex::new(bilingual_llm::TranslationCache::open_in_memory().unwrap()));
+        s.bilingual.as_mut().unwrap().attach_stores(Some(cache), None);
+
+        let p1_id = s.bilingual.as_ref().unwrap().doc.paragraphs[0].id.to_string();
+        let mock = Arc::new(MockProvider::new("foundry", "mini", true));
+        mock.push_json(
+            json!({
+                "paragraphs": [{
+                    "id": p1_id,
+                    "target": [{ "sid": "1.1", "text": "본 계약의 목적." }]
+                }]
+            })
+            .to_string(),
+        );
+        s.bilingual.as_mut().unwrap().provider_override = Some(mock);
+
+        // Caret is at paragraph 0 by default -> translateSelection translates paragraph 0.
+        let tr = s.run("bilingual.translateSelection", &json!({})).unwrap();
+        assert_eq!(tr["translated"], json!(1));
+        assert_eq!(s.bilingual.as_ref().unwrap().doc.paragraphs[0].ko.text, "본 계약의 목적.");
+
+        // Glossary CSV export & re-import into a fresh session.
+        s.run("bilingual.glossaryAdd", &json!({"en": "Confidential", "ko": "기밀", "scope": "document"})).unwrap();
+        let csv_path = dir.join("glossary.csv");
+        let exp = s.run("bilingual.glossaryExportCsv", &json!({"path": csv_path.to_string_lossy()})).unwrap();
+        assert_eq!(exp["exported"], json!(1));
+
+        let mut s2 = sample_session();
+        s2.run("bilingual.init", &json!({"lang": "en"})).unwrap();
+        let imp = s2.run("bilingual.glossaryImportCsv", &json!({"path": csv_path.to_string_lossy(), "scope": "document"})).unwrap();
+        assert_eq!(imp["imported"], json!(1));
+
+        // Clear cache succeeds cleanly.
+        let clr = s.run("bilingual.clearCache", &json!({})).unwrap();
+        assert_eq!(clr["cleared"], json!(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

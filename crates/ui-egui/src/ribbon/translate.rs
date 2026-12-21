@@ -42,6 +42,11 @@ pub(super) fn translate(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .icon(IconId::new("sideToSide"))
                     .arrangement(Arrangement::Stacked)
                     .show(ui);
+                Button::command(CommandRef::with_params("bilingual.translateSelection", json!({"async": true})))
+                    .label(tl!("Translate\nSelection").to_string())
+                    .icon(IconId::new("sideToSide"))
+                    .arrangement(Arrangement::Stacked)
+                    .show(ui);
                 Button::command(CommandRef::with_params("bilingual.savePair", json!({})))
                     .label(tl!("Save\nEN / KR").to_string())
                     .icon(IconId::new("printLayout"))

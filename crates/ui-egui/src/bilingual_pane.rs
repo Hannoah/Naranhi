@@ -54,6 +54,7 @@ impl PartnerPageCache {
 pub(crate) struct BilingualUiState {
     pub(crate) selected_para: Option<ParaId>,
     pub(crate) last_synced_para_idx: Option<usize>,
+    pub(crate) last_left_scroll_y: f64,
     pub(crate) partner_card_mode: bool,
     pub(crate) partner_pages: PartnerPageCache,
     pub(crate) ai_instruction: String,
@@ -145,11 +146,17 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
             if ui.add_enabled(job_info.is_none(), egui::Button::new("Translate All")).clicked() {
                 actions.push(("bilingual.translate", json!({"all": true, "async": true})));
             }
+            if ui.add_enabled(job_info.is_none(), egui::Button::new("Translate Selection")).clicked() {
+                actions.push(("bilingual.translateSelection", json!({"async": true})));
+            }
             if ui.button("Save _EN / _KR").clicked() {
                 actions.push(("bilingual.savePair", json!({})));
             }
             if ui.button("Switch Side").clicked() {
                 actions.push(("bilingual.switchSide", json!({})));
+            }
+            if ui.small_button("Clear Cache").clicked() {
+                actions.push(("bilingual.clearCache", json!({})));
             }
         });
         if !state.available_providers.is_empty() {

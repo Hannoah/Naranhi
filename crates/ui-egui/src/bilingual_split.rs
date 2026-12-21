@@ -44,6 +44,13 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
         });
         ui.separator();
         ui.allocate_ui_with_layout(egui::vec2(half_width, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+            let left_scroll_y = app.canvas.view.offset.1;
+            let left_zoom = app.canvas.view.zoom;
+            let left_total_pt_h: f32 = if app.session.bilingual.as_ref().is_some_and(|s| s.sync_scroll) {
+                app.session.layout().pages.iter().map(|p| p.h + 16.0).sum()
+            } else {
+                0.0
+            };
             if let Some(st) = app.session.bilingual.as_ref() {
                 let active_sel = active_para_selection(&app.session.doc, &app.session.sel, active_lang);
                 let busy = is_job_busy(st);
@@ -55,7 +62,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
                     let sync_ctx = build_sync_context(active_sel, st, bui, active_lang, partner_lang, busy);
                     show_partner_sheet(bui, ui, &sync_ctx, &st.doc.paragraphs, &mut actions);
                 } else {
-                    show_partner_word_pages(ui, st, bui, &mut actions);
+                    let left_scroll_ratio = compute_left_scroll_ratio(st.sync_scroll, left_scroll_y, left_zoom, left_total_pt_h, bui);
+                    show_partner_word_pages(ui, st, bui, left_scroll_ratio, &mut actions);
                 }
             }
         });
@@ -148,7 +156,28 @@ fn show_partner_toolbar(
     });
 }
 
-fn show_partner_word_pages(ui: &mut Ui, st: &BilingualState, bui: &mut BilingualUiState, actions: &mut Vec<(&'static str, serde_json::Value)>) {
+fn compute_left_scroll_ratio(sync_scroll: bool, cur_y: f64, zoom: f64, total_pt_h: f32, bui: &mut BilingualUiState) -> Option<f32> {
+    if !sync_scroll {
+        return None;
+    }
+    if (cur_y - bui.last_left_scroll_y).abs() < 0.5 {
+        return None;
+    }
+    bui.last_left_scroll_y = cur_y;
+    let total_px = f64::from(total_pt_h) * zoom.max(0.1);
+    if total_px <= 1.0 {
+        return Some(0.0);
+    }
+    Some((cur_y / total_px).clamp(0.0, 1.0) as f32)
+}
+
+fn show_partner_word_pages(
+    ui: &mut Ui,
+    st: &BilingualState,
+    bui: &mut BilingualUiState,
+    left_scroll_ratio: Option<f32>,
+    actions: &mut Vec<(&'static str, serde_json::Value)>,
+) {
     let dark = ui.visuals().dark_mode;
     let desk_bg = if dark { Color32::from_rgb(30, 32, 38) } else { Color32::from_rgb(232, 235, 240) };
     let border_col = if dark { Color32::from_rgb(64, 68, 78) } else { Color32::from_rgb(198, 203, 212) };
@@ -157,7 +186,13 @@ fn show_partner_word_pages(ui: &mut Ui, st: &BilingualState, bui: &mut Bilingual
         let avail_w = ui.available_width();
         bui.partner_pages.ensure(ui.ctx(), &st.partner_doc, st.partner_rev, avail_w);
         let page_count = bui.partner_pages.textures.len();
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let est_total_h: f32 = bui.partner_pages.textures.iter().map(|(_, sz)| sz.y + 32.0).sum();
+        let scrollable_h = (est_total_h - ui.available_height()).max(0.0);
+        let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(ratio) = left_scroll_ratio {
+            scroll = scroll.vertical_scroll_offset(ratio * scrollable_h);
+        }
+        scroll.show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 for (idx, (tex, size)) in bui.partner_pages.textures.iter().enumerate() {
                     Frame::new()
