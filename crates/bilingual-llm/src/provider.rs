@@ -361,7 +361,7 @@ impl CliProvider {
 
     pub fn copilot_cli(name: impl Into<String>, command: &str, model: &str, caps: Caps) -> Self {
         let cmd = if command.trim().is_empty() { "copilot" } else { command.trim() };
-        let mut args = vec!["-s".to_string(), "-p".to_string(), "-".to_string()];
+        let mut args = vec!["-s".to_string(), "-p".to_string(), "Follow the instructions from stdin and respond with valid JSON only.".to_string()];
         if !model.trim().is_empty() {
             args.push("--model".to_string());
             args.push(model.trim().to_string());

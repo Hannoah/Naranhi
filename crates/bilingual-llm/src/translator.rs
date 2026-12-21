@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bilingual_core::validate::check_numeric_consistency;
@@ -40,11 +41,23 @@ struct Job {
 pub struct TranslationService {
     provider: Arc<dyn Provider>,
     cache: Option<Arc<Mutex<TranslationCache>>>,
+    progress: Option<Arc<AtomicUsize>>,
 }
 
 impl TranslationService {
     pub fn new(provider: Arc<dyn Provider>, cache: Option<Arc<Mutex<TranslationCache>>>) -> Self {
-        Self { provider, cache }
+        Self { provider, cache, progress: None }
+    }
+
+    pub fn with_progress(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.progress = Some(counter);
+        self
+    }
+
+    fn tick_progress(&self) {
+        if let Some(counter) = &self.progress {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn check_internal_policy(&self, doc: &BilingualDoc) -> Result<(), LlmError> {
@@ -122,6 +135,7 @@ impl TranslationService {
                 apply_and_check(&mut doc.paragraphs[idx], idx + 1, from, to, &cached_target, &merged);
                 summary.cached += 1;
                 summary.warnings += doc.paragraphs[idx].warnings.len();
+                self.tick_progress();
                 continue;
             }
             let relevant: Vec<GlossaryPair> = merged.matching_for_text(&src_text, from).iter().map(GlossaryPair::from).collect();
@@ -172,11 +186,13 @@ impl TranslationService {
                         apply_and_check(&mut doc.paragraphs[job.idx], job.idx + 1, job.from, job.to, &target_sents, merged);
                         summary.translated += 1;
                         summary.warnings += doc.paragraphs[job.idx].warnings.len();
+                        self.tick_progress();
                     }
                     Err(err_msg) => {
                         tracing::warn!(para_id = %job.para_id, error = %err_msg, "translation failed");
                         doc.paragraphs[job.idx].warnings.push(ParaWarning::TranslationError(err_msg));
                         summary.failed += 1;
+                        self.tick_progress();
                     }
                 }
             }

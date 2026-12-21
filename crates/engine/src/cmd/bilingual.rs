@@ -11,7 +11,7 @@ use uuid::Uuid;
 use wordcraft_doc::{StoryRef, count_chars};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::bilingual::{BilingualJob, BilingualJobOutcome};
+use crate::bilingual::{BilingualJob, BilingualJobOutcome, BilingualJobProgress};
 use crate::bilingual::{BilingualState, build_empty_mirror, collect_doc_paragraphs};
 use crate::{CmdError, CmdResult, CommandSpec, Session};
 
@@ -278,6 +278,7 @@ fn cmd_init(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     state.attach_default_stores();
     s.bilingual = Some(state);
+    s.view.bilingual_pane = true;
     Ok(json!({
         "lang": lang.code(),
         "paragraphs": count,
@@ -305,6 +306,7 @@ fn cmd_open_pair(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     state.attach_default_stores();
     s.bilingual = Some(state);
+    s.view.bilingual_pane = true;
 
     Ok(json!({
         "pair_id": pair_id,
@@ -472,13 +474,25 @@ fn cmd_translate(s: &mut Session, p: &Value) -> CmdResult {
     let glossary = state.global_glossary.clone();
 
     if async_mode {
+        let total = if all {
+            state.doc.paragraphs.iter().filter(|p| p.translation_mode(true).is_some()).count()
+        } else {
+            ids.iter().filter(|id| state.doc.get(**id).is_some_and(|p| p.translation_mode(false).is_some())).count()
+        };
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let progress = std::sync::Arc::new(BilingualJobProgress {
+            completed: std::sync::Arc::clone(&completed),
+            total,
+            provider: provider.name().to_string(),
+            started_at: std::time::Instant::now(),
+        });
         let mut doc_clone = state.doc.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let label = if all { "Translating All".to_string() } else { "Translating Selection".to_string() };
         std::thread::spawn(move || {
             let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
-                    let svc = bilingual_llm::TranslationService::new(provider, cache);
+                    let svc = bilingual_llm::TranslationService::new(provider, cache).with_progress(completed);
                     let res = if all {
                         rt.block_on(svc.translate_all(&mut doc_clone, &glossary))
                     } else {
@@ -493,7 +507,8 @@ fn cmd_translate(s: &mut Session, p: &Value) -> CmdResult {
             };
             let _ = tx.send(BilingualJobOutcome::Translate(outcome));
         });
-        state.active_job = Some(BilingualJob { label, rx });
+        state.last_banner = None;
+        state.active_job = Some(BilingualJob { label, progress, rx });
         return Ok(json!({ "started": true, "async": true }));
     }
 
@@ -562,6 +577,12 @@ fn cmd_edit(s: &mut Session, p: &Value) -> CmdResult {
     let glossary = state.global_glossary.clone();
 
     if async_mode {
+        let progress = std::sync::Arc::new(BilingualJobProgress {
+            completed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            total: ids.len(),
+            provider: provider.name().to_string(),
+            started_at: std::time::Instant::now(),
+        });
         let mut doc_clone = state.doc.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -584,7 +605,8 @@ fn cmd_edit(s: &mut Session, p: &Value) -> CmdResult {
             };
             let _ = tx.send(BilingualJobOutcome::Edit(outcome));
         });
-        state.active_job = Some(BilingualJob { label: "AI Edit".to_string(), rx });
+        state.last_banner = None;
+        state.active_job = Some(BilingualJob { label: "AI Edit".to_string(), progress, rx });
         return Ok(json!({ "started": true, "async": true }));
     }
 
@@ -791,6 +813,9 @@ fn cmd_toggle_view(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(prov) = p.get("active_provider").and_then(Value::as_str) {
         state.active_provider = prov.to_string();
     }
+    if p.get("dismiss_banner").and_then(Value::as_bool).unwrap_or(false) {
+        state.last_banner = None;
+    }
     Ok(json!({
         "sync_scroll": state.sync_scroll,
         "sync_selection": state.sync_selection,
@@ -806,6 +831,7 @@ fn cmd_switch_side(s: &mut Session, _p: &Value) -> CmdResult {
     };
     std::mem::swap(&mut s.doc, &mut state.partner_doc);
     state.active_lang = state.active_lang.other();
+    state.partner_rev = state.partner_rev.wrapping_add(1);
     let active_lang = state.active_lang.code();
     let chars = count_chars(&s.doc.plain_text(StoryRef::Body));
     s.sel.anchor = s.doc.start_of(StoryRef::Body);
@@ -862,9 +888,11 @@ impl Session {
         match outcome {
             BilingualJobOutcome::Translate(Ok((updated_doc, summary))) => {
                 self.checkpoint("Bilingual Translate");
+                let msg = format!("Translated {} paragraph(s) ({} cached, {} failed)", summary.translated, summary.cached, summary.failed);
                 if let Some(state) = self.bilingual.as_mut() {
                     state.doc = updated_doc;
                     sync_all_translated_paras(state, &mut self.doc);
+                    state.last_banner = Some((msg, summary.failed > 0 && summary.translated == 0 && summary.cached == 0));
                 }
                 self.touch();
                 Some(Ok(json!({
@@ -877,8 +905,10 @@ impl Session {
                 })))
             }
             BilingualJobOutcome::Edit(Ok((updated_doc, staged_ids, staged))) => {
+                let msg = format!("Staged AI edit for {staged} paragraph(s) — review in Translation Assistant");
                 if let Some(state) = self.bilingual.as_mut() {
                     state.doc = updated_doc;
+                    state.last_banner = Some((msg, false));
                 }
                 Some(Ok(json!({
                     "kind": "edit",
@@ -886,7 +916,12 @@ impl Session {
                     "para_ids": staged_ids,
                 })))
             }
-            BilingualJobOutcome::Translate(Err(e)) | BilingualJobOutcome::Edit(Err(e)) => Some(Err(e)),
+            BilingualJobOutcome::Translate(Err(e)) | BilingualJobOutcome::Edit(Err(e)) => {
+                if let Some(state) = self.bilingual.as_mut() {
+                    state.last_banner = Some((e.clone(), true));
+                }
+                Some(Err(e))
+            }
         }
     }
 }

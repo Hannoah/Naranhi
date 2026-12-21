@@ -7,11 +7,55 @@ use serde_json::json;
 
 use crate::WordApp;
 
+/// Cached rasterized A4 pages of `partner_doc` rendered via `wordcraft_layout` + `wordcraft_render`.
+pub(crate) struct PartnerPageCache {
+    rev: u64,
+    width_bucket: u32,
+    dpi_key: u32,
+    layout_cache: wordcraft_layout::LayoutCache,
+    pub(crate) textures: Vec<(egui::TextureHandle, egui::Vec2)>,
+}
+
+impl Default for PartnerPageCache {
+    fn default() -> Self {
+        Self { rev: 0, width_bucket: 0, dpi_key: 0, layout_cache: wordcraft_layout::LayoutCache::new(), textures: Vec::new() }
+    }
+}
+
+impl PartnerPageCache {
+    pub(crate) fn ensure(&mut self, ctx: &egui::Context, doc: &wordcraft_doc::Document, rev: u64, avail_w: f32) {
+        let width_bucket = ((avail_w.max(180.0) as u32) / 16) * 16;
+        let dpi = ctx.pixels_per_point();
+        let dpi_key = (dpi * 100.0).round() as u32;
+        if self.rev == rev && self.width_bucket == width_bucket && self.dpi_key == dpi_key && !self.textures.is_empty() {
+            return;
+        }
+        let layout = wordcraft_layout::layout(doc, &mut self.layout_cache, &wordcraft_layout::LayoutOptions::default());
+        let target_w = (avail_w - 36.0).max(160.0);
+        let opts = wordcraft_render::RenderOptions::default();
+        let mut new_textures = Vec::with_capacity(layout.pages.len());
+        for (idx, page) in layout.pages.iter().enumerate() {
+            let fit_scale = (target_w / page.w.max(1.0)).clamp(0.25, 2.0);
+            let raster_scale = (fit_scale * dpi).clamp(0.5, 2.5);
+            let img = wordcraft_render::render_page(doc, page, raster_scale, &opts);
+            let color_img = egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels);
+            let tex = ctx.load_texture(format!("naranhi_partner_p{idx}_{rev}_{width_bucket}"), color_img, egui::TextureOptions::LINEAR);
+            new_textures.push((tex, egui::vec2(page.w * fit_scale, page.h * fit_scale)));
+        }
+        self.rev = rev;
+        self.width_bucket = width_bucket;
+        self.dpi_key = dpi_key;
+        self.textures = new_textures;
+    }
+}
+
 /// Transient UI state for the Translation Assistant pane and partner-side inline editor.
 #[derive(Default)]
 pub(crate) struct BilingualUiState {
     pub(crate) selected_para: Option<ParaId>,
     pub(crate) last_synced_para_idx: Option<usize>,
+    pub(crate) partner_card_mode: bool,
+    pub(crate) partner_pages: PartnerPageCache,
     pub(crate) ai_instruction: String,
     pub(crate) glossary_en: String,
     pub(crate) glossary_ko: String,
@@ -44,14 +88,19 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
             bilingual_core::Lang::En => "EN",
             bilingual_core::Lang::Ko => "KR",
         };
-        let job_running = {
+        let job_info = {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                state.active_job.as_ref().map(|j| j.label.as_str())
+                state.active_job.as_ref().map(|j| {
+                    let done = j.progress.completed.load(std::sync::atomic::Ordering::Relaxed);
+                    let total = j.progress.total;
+                    let secs = j.progress.started_at.elapsed().as_secs_f32();
+                    (j.label.as_str(), j.progress.provider.as_str(), done, total, secs)
+                })
             }
             #[cfg(target_arch = "wasm32")]
             {
-                None::<&str>
+                None::<(&str, &str, usize, usize, f32)>
             }
         };
 
@@ -63,12 +112,37 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
             ))
             .small(),
         );
-        if let Some(label) = job_running {
-            ui.label(RichText::new(format!("Running: {label}…")).small().color(Color32::from_rgb(37, 99, 235)));
+        if let Some((label, prov, done, total, secs)) = job_info {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(239, 246, 255))
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(147, 197, 253)))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(RichText::new(format!("{prov} · {label} ({done}/{total}) · {secs:.1}s")).small().strong());
+                    });
+                    let frac = if total > 0 { (done as f32 / total as f32).clamp(0.05, 1.0) } else { 0.5 };
+                    ui.add(egui::ProgressBar::new(frac).animate(true).desired_height(5.0));
+                });
+        } else if let Some((msg, is_err)) = state.last_banner.as_ref() {
+            let (bg, border, fg) = if *is_err {
+                (Color32::from_rgb(254, 242, 242), Color32::from_rgb(252, 165, 165), Color32::from_rgb(185, 28, 28))
+            } else {
+                (Color32::from_rgb(236, 253, 245), Color32::from_rgb(110, 231, 183), Color32::from_rgb(6, 95, 70))
+            };
+            egui::Frame::new().fill(bg).stroke(egui::Stroke::new(1.0, border)).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(msg).small().color(fg));
+                    if ui.small_button("×").clicked() {
+                        actions.push(("bilingual.toggleView", json!({"dismiss_banner": true})));
+                    }
+                });
+            });
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(job_running.is_none(), egui::Button::new("Translate All")).clicked() {
+            if ui.add_enabled(job_info.is_none(), egui::Button::new("Translate All")).clicked() {
                 actions.push(("bilingual.translate", json!({"all": true, "async": true})));
             }
             if ui.button("Save _EN / _KR").clicked() {
@@ -90,7 +164,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
         }
 
         ui.separator();
-        show_ai_edit_section(bui, ui, job_running.is_some(), &mut actions);
+        show_ai_edit_section(bui, ui, job_info.is_some(), &mut actions);
 
         let pending_count = state.doc.paragraphs.iter().filter(|p| p.status == ParaStatus::PendingEdit).count();
         if pending_count > 0 {

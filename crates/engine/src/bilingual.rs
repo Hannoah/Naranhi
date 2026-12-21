@@ -4,7 +4,11 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, mpsc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 use bilingual_core::{BilingualDoc, EditHistoryTracker, Glossary, GlossarySuggestion, Lang, ParaStatus, extract_prefix};
 use wordcraft_doc::para::OBJ;
@@ -28,8 +32,17 @@ pub enum BilingualJobOutcome {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub struct BilingualJobProgress {
+    pub completed: Arc<AtomicUsize>,
+    pub total: usize,
+    pub provider: String,
+    pub started_at: Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub struct BilingualJob {
     pub label: String,
+    pub progress: Arc<BilingualJobProgress>,
     pub rx: mpsc::Receiver<BilingualJobOutcome>,
 }
 
@@ -38,6 +51,8 @@ pub struct BilingualState {
     pub doc: BilingualDoc,
     /// The document NOT currently mounted in `Session::doc`.
     pub partner_doc: Document,
+    /// Monotonic revision bumped whenever `partner_doc` changes so UI page textures re-render only on change.
+    pub partner_rev: u64,
     /// Which language side is currently mounted in `Session::doc`.
     pub active_lang: Lang,
     pub en_path: Option<PathBuf>,
@@ -50,6 +65,7 @@ pub struct BilingualState {
     pub show_sent_ids: bool,
     pub active_provider: String,
     pub available_providers: Vec<String>,
+    pub last_banner: Option<(String, bool)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub provider_override: Option<Arc<dyn bilingual_llm::Provider>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -65,6 +81,7 @@ impl BilingualState {
         Self {
             doc,
             partner_doc,
+            partner_rev: 1,
             active_lang,
             en_path: None,
             ko_path: None,
@@ -76,6 +93,7 @@ impl BilingualState {
             show_sent_ids: false,
             active_provider: String::new(),
             available_providers: Vec::new(),
+            last_banner: None,
             #[cfg(not(target_arch = "wasm32"))]
             provider_override: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -156,6 +174,7 @@ impl BilingualState {
     pub fn restore_snapshot(&mut self, snap: BilingualSnapshot) {
         self.doc = snap.doc;
         self.partner_doc = snap.partner_doc;
+        self.partner_rev = self.partner_rev.wrapping_add(1);
         self.active_lang = snap.active_lang;
     }
 
@@ -180,6 +199,7 @@ impl BilingualState {
                 for _ in 0..body_delta {
                     self.partner_doc.body.insert(insert_at, Arc::new(Block::Para(DocParagraph::new())));
                 }
+                self.partner_rev = self.partner_rev.wrapping_add(1);
             }
         } else if new_texts.len() < self.doc.paragraphs.len() {
             let delta = self.doc.paragraphs.len() - new_texts.len();
@@ -198,6 +218,7 @@ impl BilingualState {
                         self.partner_doc.body.remove(rm);
                     }
                 }
+                self.partner_rev = self.partner_rev.wrapping_add(1);
             }
         }
 
@@ -238,9 +259,14 @@ impl BilingualState {
     /// Update the plain text of the paragraph at deterministic traversal index `para_idx`
     /// on the document corresponding to `lang` (preserving paragraph style, numbering, and mark).
     pub fn sync_wordcraft_para(&mut self, active_doc: &mut Document, para_idx: usize, lang: Lang, new_text: &str) -> bool {
-        let target = if lang == self.active_lang { active_doc } else { &mut self.partner_doc };
+        let is_partner = lang != self.active_lang;
+        let target = if is_partner { &mut self.partner_doc } else { active_doc };
         let mut cursor = 0usize;
-        replace_para_text_in_blocks(&mut target.body, para_idx, &mut cursor, new_text)
+        let updated = replace_para_text_in_blocks(&mut target.body, para_idx, &mut cursor, new_text, lang);
+        if updated && is_partner {
+            self.partner_rev = self.partner_rev.wrapping_add(1);
+        }
+        updated
     }
 
     /// Return immutable references to `(en_doc, ko_doc)` without cloning.
@@ -395,14 +421,22 @@ fn plain_offset(raw: &str, raw_byte_off: usize) -> usize {
     plain
 }
 
-fn replace_para_text_in_blocks(blocks: &mut Blocks, target_idx: usize, cursor: &mut usize, new_text: &str) -> bool {
+fn replace_para_text_in_blocks(blocks: &mut Blocks, target_idx: usize, cursor: &mut usize, new_text: &str, lang: Lang) -> bool {
     for block_arc in blocks.iter_mut() {
         let block = Arc::make_mut(block_arc);
         match block {
             Block::Para(p) => {
                 if *cursor == target_idx {
                     let clean: String = new_text.chars().filter(|c| *c != OBJ).collect();
-                    let props = p.runs.first().map(|r| r.props.clone()).unwrap_or_else(|| p.mark.clone());
+                    let mut props = p.runs.first().map(|r| r.props.clone()).unwrap_or_else(|| p.mark.clone());
+                    if lang == Lang::Ko {
+                        if props.font_ea.is_none() {
+                            props.font_ea = Some("Malgun Gothic".to_string());
+                        }
+                        if props.lang_ea.is_none() {
+                            props.lang_ea = Some("ko-KR".to_string());
+                        }
+                    }
                     p.runs = if clean.is_empty() { Vec::new() } else { vec![Run { len: clean.len(), props }] };
                     p.text = clean;
                     p.objects.clear();
@@ -414,7 +448,7 @@ fn replace_para_text_in_blocks(blocks: &mut Blocks, target_idx: usize, cursor: &
             Block::Table(t) => {
                 for row in &mut t.rows {
                     for cell in &mut row.cells {
-                        if replace_para_text_in_blocks(&mut cell.blocks, target_idx, cursor, new_text) {
+                        if replace_para_text_in_blocks(&mut cell.blocks, target_idx, cursor, new_text, lang) {
                             return true;
                         }
                     }

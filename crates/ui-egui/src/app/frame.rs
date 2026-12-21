@@ -227,7 +227,7 @@ impl WordApp {
             }
             ctx.request_repaint();
         } else if self.session.bilingual.as_ref().is_some_and(|b| b.active_job.is_some()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         crate::font_download::tick(self);
         zotero::show_question(self);
