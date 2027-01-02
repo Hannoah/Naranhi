@@ -4,11 +4,14 @@
 /// full-width form? (Latin, Cyrillic and symbols come from the interface's Latin faces.)
 pub fn is_cjk(c: char) -> bool {
     matches!(c,
-        '\u{2E80}'..='\u{2FDF}' // radicals
+        '\u{1100}'..='\u{11FF}' // Hangul Jamo
+        | '\u{2E80}'..='\u{2FDF}' // radicals
         | '\u{3000}'..='\u{33FF}' // punctuation, kana, bopomofo, compatibility
         | '\u{3400}'..='\u{4DBF}' // extension A
         | '\u{4E00}'..='\u{9FFF}' // unified ideographs
+        | '\u{A960}'..='\u{A97F}' // Hangul Jamo Extended-A
         | '\u{AC00}'..='\u{D7AF}' // Hangul syllables
+        | '\u{D7B0}'..='\u{D7FF}' // Hangul Jamo Extended-B
         | '\u{F900}'..='\u{FAFF}' // compatibility ideographs
         | '\u{FE30}'..='\u{FE4F}' // vertical forms
         | '\u{FF00}'..='\u{FFEF}' // full-width forms

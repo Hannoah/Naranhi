@@ -25,13 +25,21 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate),
+            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate).with_source(fork_check()),
             #[cfg(not(target_arch = "wasm32"))]
             startup_check: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             stub_calls: Default::default(),
         }
     }
+}
+
+/// Naranhi is a fork of WordCraft, so upstream WordCraft self-updates are intentionally disabled
+/// (applying them would fail or overwrite Naranhi with upstream WordCraft).
+#[cfg(not(target_arch = "wasm32"))]
+fn fork_check() -> craft::update::updater::CheckSource {
+    let why = "Automatic updates are disabled in Naranhi. Check https://github.com/Hannoah/Naranhi for new builds.".to_string();
+    std::sync::Arc::new(move || Err(why.clone().into()))
 }
 
 /// The update prompt's words in the interface language: craft-update passes its English text and

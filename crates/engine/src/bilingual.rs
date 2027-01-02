@@ -179,10 +179,25 @@ impl BilingualState {
     }
 
     /// Reconcile `BilingualDoc` and `partner_doc` after a mutating WordCraft edit on `active_doc`.
-    pub fn sync_from_active_doc(&mut self, active_doc: &Document, _caret: &Pos) {
-        let new_texts = collect_doc_paragraphs(active_doc);
+    pub fn sync_from_active_doc(&mut self, active_doc: &Document, caret: &Pos) {
         let lang = self.active_lang;
         let old_len = self.doc.paragraphs.len();
+
+        // Fast path for normal typing (single-paragraph edits): avoid cloning every paragraph string on each keystroke.
+        if count_doc_paragraphs(active_doc) == old_len
+            && let Some(idx) = flat_para_index(active_doc, caret)
+            && let Some(para_node) = active_doc.para(StoryRef::Body, &caret.path)
+            && let Some(para) = self.doc.paragraphs.get(idx)
+        {
+            let new_text = para_node.plain_text();
+            if para.side(lang).full_text() == new_text {
+                return;
+            }
+            self.apply_single_para_edit(idx, lang, new_text);
+            return;
+        }
+
+        let new_texts = collect_doc_paragraphs(active_doc);
         let new_len = new_texts.len();
 
         let mut prefix = 0usize;
@@ -238,35 +253,38 @@ impl BilingualState {
         for offset in 0..overlap {
             let idx = prefix + offset;
             let new_text = new_texts[idx].clone();
-            let Some(para) = self.doc.paragraphs.get_mut(idx) else {
-                break;
-            };
-            let current_full = para.side(lang).full_text();
-            if current_full == new_text {
+            if self.doc.paragraphs.get(idx).is_some_and(|p| p.side(lang).full_text() == new_text) {
                 continue;
             }
-            let prev_text = para.side(lang).text.clone();
-            let other_text = para.side(lang.other()).text.clone();
-            let editing_translation = para.source == Some(lang.other()) && matches!(para.status, ParaStatus::Synced | ParaStatus::Manual);
-            para.on_user_edit(lang, new_text, idx + 1);
-            if editing_translation
-                && !other_text.is_empty()
-                && let Some(sug) = self.edit_tracker.record_edit(&other_text, &prev_text, &para.side(lang).text)
-                && !self.pending_suggestions.iter().any(|x| x.en == sug.en && x.ko == sug.ko)
-            {
-                let ignored_in_store = {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        self.glossary_store.as_ref().and_then(|s| s.lock().ok()).is_some_and(|g| g.is_ignored(&sug.en, &sug.ko).unwrap_or(false))
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        false
-                    }
-                };
-                if !ignored_in_store {
-                    self.pending_suggestions.push(sug);
+            self.apply_single_para_edit(idx, lang, new_text);
+        }
+    }
+
+    fn apply_single_para_edit(&mut self, idx: usize, lang: Lang, new_text: String) {
+        let Some(para) = self.doc.paragraphs.get_mut(idx) else {
+            return;
+        };
+        let prev_text = para.side(lang).text.clone();
+        let other_text = para.side(lang.other()).text.clone();
+        let editing_translation = para.source == Some(lang.other()) && matches!(para.status, ParaStatus::Synced | ParaStatus::Manual);
+        para.on_user_edit(lang, new_text, idx + 1);
+        if editing_translation
+            && !other_text.is_empty()
+            && let Some(sug) = self.edit_tracker.record_edit(&other_text, &prev_text, &para.side(lang).text)
+            && !self.pending_suggestions.iter().any(|x| x.en == sug.en && x.ko == sug.ko)
+        {
+            let ignored_in_store = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.glossary_store.as_ref().and_then(|s| s.lock().ok()).is_some_and(|g| g.is_ignored(&sug.en, &sug.ko).unwrap_or(false))
                 }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    false
+                }
+            };
+            if !ignored_in_store {
+                self.pending_suggestions.push(sug);
             }
         }
     }
@@ -299,6 +317,28 @@ impl BilingualState {
             Lang::Ko => (&mut self.partner_doc, active_doc),
         }
     }
+}
+
+/// Count all paragraphs across body and nested tables without allocating strings.
+pub fn count_doc_paragraphs(doc: &Document) -> usize {
+    count_in_blocks(&doc.body)
+}
+
+fn count_in_blocks(blocks: &Blocks) -> usize {
+    let mut n = 0usize;
+    for b in blocks {
+        match b.as_ref() {
+            Block::Para(_) => n += 1,
+            Block::Table(t) => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        n += count_in_blocks(&cell.blocks);
+                    }
+                }
+            }
+        }
+    }
+    n
 }
 
 /// Collect plain text of all paragraphs across body and nested tables in deterministic order.
