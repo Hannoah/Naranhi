@@ -167,6 +167,11 @@ mod tests {
         let reparsed = Glossary::from_csv(&csv, Scope::Global).unwrap();
         assert_eq!(reparsed.entries.len(), 2);
         assert_eq!(reparsed.entries[0].note.as_deref(), Some("의무"));
+
+        let multiline = Glossary::new(vec![GlossaryEntry::new("Force Majeure", "불가항력", Scope::Global).with_note("Line 1\n\"Line 2\", note")]);
+        let multiline_reparsed = Glossary::from_csv(&multiline.to_csv(), Scope::Global).unwrap();
+        assert_eq!(multiline_reparsed.entries.len(), 1);
+        assert_eq!(multiline_reparsed.entries[0].note.as_deref(), Some("Line 1\n\"Line 2\", note"));
         g.entries.clear();
 
         let mut tracker = EditHistoryTracker::new();

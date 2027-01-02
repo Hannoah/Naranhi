@@ -112,21 +112,21 @@ impl Glossary {
         out
     }
 
-    /// Import entries from CSV (`en,ko,note`). Header row is optional.
+    /// Import entries from CSV (`en,ko,note`). Header row is optional and quoted multiline fields are supported.
     pub fn from_csv(input: &str, scope: Scope) -> Result<Self, CoreError> {
         let mut entries = Vec::new();
-        for (idx, raw_line) in input.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() {
+        for (record_idx, (line_no, fields)) in parse_csv_records(input)?.into_iter().enumerate() {
+            if fields.iter().all(|f| f.trim().is_empty()) {
                 continue;
             }
-            let fields = parse_csv_line(line).map_err(|msg| CoreError::InvalidGlossaryCsv { line: idx + 1, message: msg })?;
-            if idx == 0 && fields.first().is_some_and(|s| s.eq_ignore_ascii_case("en")) && fields.get(1).is_some_and(|s| s.eq_ignore_ascii_case("ko"))
+            if record_idx == 0
+                && fields.first().is_some_and(|s| s.trim().eq_ignore_ascii_case("en"))
+                && fields.get(1).is_some_and(|s| s.trim().eq_ignore_ascii_case("ko"))
             {
                 continue;
             }
             if fields.len() < 2 || fields[0].trim().is_empty() || fields[1].trim().is_empty() {
-                return Err(CoreError::InvalidGlossaryCsv { line: idx + 1, message: "expected at least en,ko columns".to_string() });
+                return Err(CoreError::InvalidGlossaryCsv { line: line_no, message: "expected at least en,ko columns".to_string() });
             }
             let note = fields.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
             let mut entry = GlossaryEntry::new(fields[0].trim(), fields[1].trim(), scope);
@@ -167,11 +167,14 @@ fn csv_escape(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
 }
 
-fn parse_csv_line(line: &str) -> Result<Vec<String>, String> {
+fn parse_csv_records(input: &str) -> Result<Vec<(usize, Vec<String>)>, CoreError> {
+    let mut records = Vec::new();
     let mut fields = Vec::new();
     let mut current = String::new();
-    let mut chars = line.chars().peekable();
+    let mut chars = input.chars().peekable();
     let mut in_quotes = false;
+    let mut line_no = 1usize;
+    let mut record_line = 1usize;
 
     while let Some(c) = chars.next() {
         if in_quotes {
@@ -183,21 +186,40 @@ fn parse_csv_line(line: &str) -> Result<Vec<String>, String> {
                     in_quotes = false;
                 }
             } else {
+                if c == '\n' {
+                    line_no += 1;
+                } else if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                    line_no += 1;
+                    current.push('\n');
+                    continue;
+                }
                 current.push(c);
             }
         } else if c == '"' && current.is_empty() {
             in_quotes = true;
         } else if c == ',' {
             fields.push(std::mem::take(&mut current));
+        } else if c == '\n' || c == '\r' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            fields.push(std::mem::take(&mut current));
+            records.push((record_line, std::mem::take(&mut fields)));
+            line_no += 1;
+            record_line = line_no;
         } else {
             current.push(c);
         }
     }
     if in_quotes {
-        return Err("unterminated quoted field".to_string());
+        return Err(CoreError::InvalidGlossaryCsv { line: record_line, message: "unterminated quoted field".to_string() });
     }
-    fields.push(current);
-    Ok(fields)
+    if !fields.is_empty() || !current.is_empty() {
+        fields.push(current);
+        records.push((record_line, fields));
+    }
+    Ok(records)
 }
 
 /// Proposal surfaced in the assistant pane after 3 identical user corrections.

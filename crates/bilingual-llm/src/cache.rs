@@ -9,6 +9,8 @@ use crate::error::LlmError;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub source_hash: u64,
+    pub prev_target_hash: u64,
+    pub source_sent_count: usize,
     pub from_lang: String,
     pub to_lang: String,
     pub mode: String,
@@ -36,20 +38,36 @@ impl TranslationCache {
     }
 
     fn init(conn: Connection) -> Result<Self, LlmError> {
+        let needs_reset = Self::has_legacy_schema(&conn)?;
+        if needs_reset {
+            conn.execute_batch("DROP TABLE IF EXISTS translation_cache;").map_err(|e| LlmError::Cache(e.to_string()))?;
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS translation_cache (
                 source_hash TEXT NOT NULL,
+                prev_target_hash TEXT NOT NULL,
+                source_sent_count INTEGER NOT NULL,
                 from_lang TEXT NOT NULL,
                 to_lang TEXT NOT NULL,
                 mode TEXT NOT NULL,
                 glossary_hash TEXT NOT NULL,
                 model TEXT NOT NULL,
                 target_json TEXT NOT NULL,
-                PRIMARY KEY (source_hash, from_lang, to_lang, mode, glossary_hash, model)
+                PRIMARY KEY (source_hash, prev_target_hash, source_sent_count, from_lang, to_lang, mode, glossary_hash, model)
             );",
         )
         .map_err(|e| LlmError::Cache(e.to_string()))?;
         Ok(Self { conn })
+    }
+
+    fn has_legacy_schema(conn: &Connection) -> Result<bool, LlmError> {
+        let mut stmt = conn.prepare("PRAGMA table_info(translation_cache)").map_err(|e| LlmError::Cache(e.to_string()))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| LlmError::Cache(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| LlmError::Cache(e.to_string()))?;
+        Ok(!cols.is_empty() && (!cols.iter().any(|c| c == "prev_target_hash") || !cols.iter().any(|c| c == "source_sent_count")))
     }
 
     pub fn get(&self, key: &CacheKey) -> Result<Option<Vec<ProposedSentence>>, LlmError> {
@@ -57,9 +75,18 @@ impl TranslationCache {
             .conn
             .query_row(
                 "SELECT target_json FROM translation_cache
-                 WHERE source_hash = ?1 AND from_lang = ?2 AND to_lang = ?3
-                   AND mode = ?4 AND glossary_hash = ?5 AND model = ?6",
-                params![key.source_hash.to_string(), key.from_lang, key.to_lang, key.mode, key.glossary_hash.to_string(), key.model],
+                 WHERE source_hash = ?1 AND prev_target_hash = ?2 AND source_sent_count = ?3
+                   AND from_lang = ?4 AND to_lang = ?5 AND mode = ?6 AND glossary_hash = ?7 AND model = ?8",
+                params![
+                    key.source_hash.to_string(),
+                    key.prev_target_hash.to_string(),
+                    key.source_sent_count as i64,
+                    key.from_lang,
+                    key.to_lang,
+                    key.mode,
+                    key.glossary_hash.to_string(),
+                    key.model
+                ],
                 |row| row.get(0),
             )
             .optional()
@@ -75,9 +102,19 @@ impl TranslationCache {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO translation_cache
-                 (source_hash, from_lang, to_lang, mode, glossary_hash, model, target_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![key.source_hash.to_string(), key.from_lang, key.to_lang, key.mode, key.glossary_hash.to_string(), key.model, json],
+                 (source_hash, prev_target_hash, source_sent_count, from_lang, to_lang, mode, glossary_hash, model, target_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    key.source_hash.to_string(),
+                    key.prev_target_hash.to_string(),
+                    key.source_sent_count as i64,
+                    key.from_lang,
+                    key.to_lang,
+                    key.mode,
+                    key.glossary_hash.to_string(),
+                    key.model,
+                    json
+                ],
             )
             .map_err(|e| LlmError::Cache(e.to_string()))?;
         Ok(())

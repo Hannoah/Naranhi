@@ -61,17 +61,53 @@ impl BiwordSidecar {
     }
 
     pub fn from_xml(xml: &str) -> Result<Self, IoError> {
-        let open_end = xml
-            .find('>')
-            .and_then(|decl_end| {
-                let rest = &xml[decl_end + 1..];
-                if xml.trim_start().starts_with("<?xml") { rest.find('>').map(|i| decl_end + 1 + i + 1) } else { Some(decl_end + 1) }
-            })
-            .ok_or_else(|| IoError::Sidecar("malformed biword.xml opening tag".to_string()))?;
-        let close_start =
-            xml[open_end..].rfind("</biword>").map(|i| open_end + i).ok_or_else(|| IoError::Sidecar("missing </biword> closing tag".to_string()))?;
-        let unescaped = unescape_xml(&xml[open_end..close_start]);
-        serde_json::from_str(&unescaped).map_err(|e| IoError::Sidecar(e.to_string()))
+        use quick_xml::Reader;
+        use quick_xml::events::Event;
+
+        let mut reader = Reader::from_str(xml);
+        let mut inside = false;
+        let mut found = false;
+        let mut json = String::new();
+
+        loop {
+            match reader.read_event().map_err(|e| IoError::Sidecar(format!("biword.xml parse error: {e}")))? {
+                Event::Start(ref e) if e.local_name().as_ref() == b"biword" => {
+                    inside = true;
+                    found = true;
+                }
+                Event::End(ref e) if e.local_name().as_ref() == b"biword" => break,
+                Event::Text(ref t) if inside => {
+                    json.push_str(&t.decode().map_err(|e| IoError::Sidecar(e.to_string()))?);
+                }
+                Event::CData(ref t) if inside => {
+                    json.push_str(&t.decode().map_err(|e| IoError::Sidecar(e.to_string()))?);
+                }
+                Event::GeneralRef(ref g) if inside => match g.resolve_char_ref() {
+                    Ok(Some(ch)) => json.push(ch),
+                    Ok(None) => {
+                        let name: &[u8] = g.as_ref();
+                        match name {
+                            b"amp" => json.push('&'),
+                            b"lt" => json.push('<'),
+                            b"gt" => json.push('>'),
+                            b"quot" => json.push('"'),
+                            b"apos" => json.push('\''),
+                            other => {
+                                let name = String::from_utf8_lossy(other);
+                                return Err(IoError::Sidecar(format!("unknown XML entity &{name}; in biword.xml")));
+                            }
+                        }
+                    }
+                    Err(e) => return Err(IoError::Sidecar(format!("invalid char ref in biword.xml: {e}"))),
+                },
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        if !found {
+            return Err(IoError::Sidecar("missing <biword> element".to_string()));
+        }
+        serde_json::from_str(&json).map_err(|e| IoError::Sidecar(e.to_string()))
     }
 }
 
@@ -86,10 +122,6 @@ fn escape_xml(s: &str) -> String {
         }
     }
     out
-}
-
-fn unescape_xml(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 /// Inject or replace `customXml/biword.xml` and its OOXML relationships/content-type entries.

@@ -171,4 +171,50 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn sidecar_rejects_traversal_and_parses_xml_entities() {
+        let dir = std::env::temp_dir().join(format!("naranhi_io_sec_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let en_path = dir.join("Sec_EN.docx");
+        let doc = make_doc(&["1.1 Hello."]);
+        let raw = wordcraft_docx::write(&doc).unwrap();
+        let sidecar = crate::sidecar::BiwordSidecar {
+            version: 1,
+            pair_id: uuid::Uuid::new_v4(),
+            self_lang: Lang::En,
+            partner_relative_path: "../outside.docx".into(),
+            internal_provider_only: false,
+            paragraphs: Vec::new(),
+            doc_glossary: Vec::new(),
+        };
+        let injected = crate::sidecar::inject_sidecar(&raw, &sidecar).unwrap();
+        std::fs::write(&en_path, injected).unwrap();
+        assert!(open_pair(&en_path, &PairSuffixes::default()).is_err());
+
+        // Verify quick-xml entity decoding (&apos;, &quot;, &#65;).
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<bw:biword xmlns:bw=\"urn:naranhi:biword:v1\" version=\"1\">{{\"version\":1,\"pair_id\":\"{}\",\"self_lang\":\"en\",\"partner_relative_path\":\"&#65;_KR.docx\",\"internal_provider_only\":false,\"paragraphs\":[],\"doc_glossary\":[]}}</bw:biword>",
+            uuid::Uuid::new_v4()
+        );
+        let parsed = crate::sidecar::BiwordSidecar::from_xml(&xml).unwrap();
+        assert_eq!(parsed.partner_relative_path, "A_KR.docx");
+
+        // Verify unmatched paragraph count mismatch preserves existing bookmarks on save.
+        let mut en_mismatch = make_doc(&["Unmatched intro", "1.1 Keep me"]);
+        let p = Paragraph::from_both("1.1 Keep me".into(), "1.1 유지".into(), 1);
+        let pid = p.id;
+        let mut bilingual = BilingualDoc::new();
+        bilingual.paragraphs.push(p);
+        let mut ko_doc = make_doc(&["1.1 유지"]);
+        let ko_path = dir.join("Sec_KR.docx");
+        save_pair_atomic(&mut en_mismatch, &mut ko_doc, &bilingual, &en_path, &ko_path).unwrap();
+        let en_bms = extract_bookmarks(&en_mismatch);
+        let ko_bms = extract_bookmarks(&ko_doc);
+        assert!(en_bms.iter().all(Option::is_none));
+        assert_eq!(ko_bms[0].as_deref(), bookmark_name(pid).strip_prefix("_bw_"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

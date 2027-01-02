@@ -112,7 +112,11 @@ impl AppConfig {
             }
             "anthropic" => {
                 let api_key = resolve_api_key(&cfg.api_key_ref)?;
-                Ok(Box::new(AnthropicProvider::new(name, &cfg.base_url, &cfg.model, api_key, ca, caps)?.with_internal(cfg.internal)))
+                Ok(Box::new(
+                    AnthropicProvider::new(name, &cfg.base_url, &cfg.model, api_key, ca, caps)?
+                        .with_internal(cfg.internal)
+                        .with_timeout(cfg.timeout_secs)?,
+                ))
             }
             "claude_cli" => {
                 Ok(Box::new(CliProvider::claude_cli(name, &cfg.command, &cfg.model, caps).with_internal(cfg.internal).with_timeout(cfg.timeout_secs)))

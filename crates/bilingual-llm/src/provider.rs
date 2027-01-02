@@ -118,7 +118,7 @@ impl Provider for OpenAiCompatibleProvider {
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
         let mut body = json!({
             "model": self.model,
-            "temperature": 0.0,
+            "temperature": req.temperature,
             "messages": [
                 { "role": "system", "content": req.system },
                 { "role": "user", "content": req.user }
@@ -176,6 +176,7 @@ pub struct AnthropicProvider {
     endpoint: String,
     model: String,
     api_key: String,
+    ca_cert_path: Option<String>,
     internal: bool,
     timeout_secs: u64,
     caps: Caps,
@@ -194,13 +195,30 @@ impl AnthropicProvider {
         let base = base_url.trim_end_matches('/');
         let endpoint = if base.ends_with("/v1/messages") { base.to_string() } else { format!("{base}/v1/messages") };
         let timeout_secs = 60;
-        let client = build_http_client(timeout_secs, ca_cert_path)?;
-        Ok(Self { name: name.into(), endpoint, model: model.into(), api_key: api_key.into(), internal: false, timeout_secs, caps, client })
+        let ca_owned = ca_cert_path.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let client = build_http_client(timeout_secs, ca_owned.as_deref())?;
+        Ok(Self {
+            name: name.into(),
+            endpoint,
+            model: model.into(),
+            api_key: api_key.into(),
+            ca_cert_path: ca_owned,
+            internal: false,
+            timeout_secs,
+            caps,
+            client,
+        })
     }
 
     pub fn with_internal(mut self, internal: bool) -> Self {
         self.internal = internal;
         self
+    }
+
+    pub fn with_timeout(mut self, timeout_secs: u64) -> Result<Self, LlmError> {
+        self.timeout_secs = timeout_secs.max(1);
+        self.client = build_http_client(self.timeout_secs, self.ca_cert_path.as_deref())?;
+        Ok(self)
     }
 }
 
@@ -209,8 +227,8 @@ impl Provider for AnthropicProvider {
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
         let body = json!({
             "model": self.model,
-            "max_tokens": 4096,
-            "temperature": 0.0,
+            "max_tokens": 8192,
+            "temperature": req.temperature,
             "system": req.system,
             "messages": [
                 { "role": "user", "content": req.user }
@@ -400,12 +418,17 @@ impl Provider for CliProvider {
         let model = self.model.clone();
         let timeout_secs = self.timeout_secs;
         let prompt = format!("{}\n\n{}\n\nRespond with valid JSON only.", req.system, req.user);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = std::sync::Arc::clone(&cancel);
 
-        let handle = tokio::task::spawn_blocking(move || run_cli_command(&command, &args, &prompt));
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), handle)
-            .await
-            .map_err(|_| LlmError::Timeout(timeout_secs))?
-            .map_err(|e| LlmError::Http(format!("CLI task join error: {e}")))??;
+        let handle = tokio::task::spawn_blocking(move || run_cli_command(&command, &args, &prompt, &cancel_worker));
+        let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), handle).await {
+            Ok(joined) => joined.map_err(|e| LlmError::Http(format!("CLI task join error: {e}")))??,
+            Err(_) => {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                return Err(LlmError::Timeout(timeout_secs));
+            }
+        };
 
         Ok(ChatResponse { content: output, model })
     }
@@ -427,43 +450,85 @@ impl Provider for CliProvider {
     }
 }
 
-fn run_cli_command(command: &str, args: &[String], prompt: &str) -> Result<String, LlmError> {
-    use std::io::Write;
+fn spawn_cli_process(command: &str, args: &[String]) -> Result<std::process::Child, LlmError> {
     use std::process::{Command, Stdio};
 
-    let mut cmd = {
+    let build = |prog: &str| {
+        let mut c = Command::new(prog);
+        c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut c = Command::new("cmd");
-            c.arg("/C").arg(command).args(args).creation_flags(CREATE_NO_WINDOW);
-            c
+            c.creation_flags(CREATE_NO_WINDOW);
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let mut c = Command::new(command);
-            c.args(args);
-            c
+        c
+    };
+
+    match build(command).spawn() {
+        Ok(child) => Ok(child),
+        #[cfg(target_os = "windows")]
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !command.contains(['.', '\\', '/']) => {
+            for ext in [".cmd", ".bat", ".exe"] {
+                if let Ok(child) = build(&format!("{command}{ext}")).spawn() {
+                    return Ok(child);
+                }
+            }
+            Err(LlmError::Http(format!("failed to spawn '{command}': {e}")))
+        }
+        Err(e) => Err(LlmError::Http(format!("failed to spawn '{command}': {e}"))),
+    }
+}
+
+fn read_pipe(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+fn run_cli_command(command: &str, args: &[String], prompt: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<String, LlmError> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    let mut child = spawn_cli_process(command, args)?;
+    let stdout_handle = read_pipe(child.stdout.take());
+    let stderr_handle = read_pipe(child.stderr.take());
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(prompt.as_bytes()).map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            LlmError::Http(format!("failed to write prompt to '{command}': {e}"))
+        })?;
+    }
+
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(LlmError::Http(format!("CLI '{command}' cancelled")));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LlmError::Http(format!("failed waiting for '{command}': {e}")));
+            }
         }
     };
 
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| LlmError::Http(format!("failed to spawn '{command}': {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(prompt.as_bytes()).map_err(|e| LlmError::Http(format!("failed to write prompt to '{command}': {e}")))?;
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let detail = if stderr.is_empty() { String::from_utf8_lossy(&stdout_bytes).trim().to_string() } else { stderr };
+        return Err(LlmError::Http(format!("CLI '{command}' exited with {status}: {detail}")));
     }
-
-    let output = child.wait_with_output().map_err(|e| LlmError::Http(format!("failed waiting for '{command}': {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let detail = if stderr.is_empty() { String::from_utf8_lossy(&output.stdout).trim().to_string() } else { stderr };
-        return Err(LlmError::Http(format!("CLI '{command}' exited with {}: {detail}", output.status)));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_string())
 }

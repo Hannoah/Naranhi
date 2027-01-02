@@ -179,41 +179,53 @@ impl BilingualState {
     }
 
     /// Reconcile `BilingualDoc` and `partner_doc` after a mutating WordCraft edit on `active_doc`.
-    pub fn sync_from_active_doc(&mut self, active_doc: &Document, caret: &Pos) {
+    pub fn sync_from_active_doc(&mut self, active_doc: &Document, _caret: &Pos) {
         let new_texts = collect_doc_paragraphs(active_doc);
         let lang = self.active_lang;
-        let caret_idx = flat_para_index(active_doc, caret).unwrap_or(self.doc.paragraphs.len());
+        let old_len = self.doc.paragraphs.len();
+        let new_len = new_texts.len();
 
-        if new_texts.len() > self.doc.paragraphs.len() {
-            let delta = new_texts.len() - self.doc.paragraphs.len();
-            let base = caret_idx.min(self.doc.paragraphs.len());
-            for offset in 0..delta {
-                let idx = (base + offset).min(self.doc.paragraphs.len());
-                let text = new_texts.get(idx).cloned().unwrap_or_default();
-                self.doc.insert_paragraph_at(idx, lang, text);
+        let mut prefix = 0usize;
+        while prefix < old_len && prefix < new_len && self.doc.paragraphs[prefix].side(lang).full_text() == new_texts[prefix] {
+            prefix += 1;
+        }
+        let mut old_end = old_len;
+        let mut new_end = new_len;
+        while old_end > prefix && new_end > prefix && self.doc.paragraphs[old_end - 1].side(lang).full_text() == new_texts[new_end - 1] {
+            old_end -= 1;
+            new_end -= 1;
+        }
+
+        let old_mid = old_end - prefix;
+        let new_mid = new_end - prefix;
+
+        if new_mid > old_mid {
+            let insert_count = new_mid - old_mid;
+            let insert_at = prefix + old_mid;
+            for offset in 0..insert_count {
+                let text = new_texts[insert_at + offset].clone();
+                self.doc.insert_paragraph_at(insert_at + offset, lang, text);
             }
             if active_doc.body.len() > self.partner_doc.body.len() {
                 let body_delta = active_doc.body.len() - self.partner_doc.body.len();
-                let pos = caret.path.0.first().copied().unwrap_or(0) as usize;
-                let insert_at = pos.min(self.partner_doc.body.len());
+                let insert_pos = insert_at.min(self.partner_doc.body.len());
                 for _ in 0..body_delta {
-                    self.partner_doc.body.insert(insert_at, Arc::new(Block::Para(DocParagraph::new())));
+                    self.partner_doc.body.insert(insert_pos, Arc::new(Block::Para(DocParagraph::new())));
                 }
                 self.partner_rev = self.partner_rev.wrapping_add(1);
             }
-        } else if new_texts.len() < self.doc.paragraphs.len() {
-            let delta = self.doc.paragraphs.len() - new_texts.len();
-            let remove_at = caret_idx.min(self.doc.paragraphs.len().saturating_sub(1));
-            for _ in 0..delta {
+        } else if old_mid > new_mid {
+            let remove_count = old_mid - new_mid;
+            let remove_at = prefix + new_mid;
+            for _ in 0..remove_count {
                 if remove_at < self.doc.paragraphs.len() {
                     self.doc.paragraphs.remove(remove_at);
                 }
             }
             if self.partner_doc.body.len() > active_doc.body.len() {
                 let body_delta = self.partner_doc.body.len() - active_doc.body.len();
-                let pos = caret.path.0.first().copied().unwrap_or(0) as usize;
                 for _ in 0..body_delta {
-                    let rm = pos.min(self.partner_doc.body.len().saturating_sub(1));
+                    let rm = remove_at.min(self.partner_doc.body.len().saturating_sub(1));
                     if rm < self.partner_doc.body.len() {
                         self.partner_doc.body.remove(rm);
                     }
@@ -222,7 +234,10 @@ impl BilingualState {
             }
         }
 
-        for (idx, new_text) in new_texts.into_iter().enumerate() {
+        let overlap = old_mid.min(new_mid);
+        for offset in 0..overlap {
+            let idx = prefix + offset;
+            let new_text = new_texts[idx].clone();
             let Some(para) = self.doc.paragraphs.get_mut(idx) else {
                 break;
             };
@@ -474,6 +489,8 @@ fn plain_offset(raw: &str, raw_byte_off: usize) -> usize {
 }
 
 fn replace_para_text_in_blocks(blocks: &mut Blocks, target_idx: usize, cursor: &mut usize, new_text: &str, lang: Lang) -> bool {
+    use wordcraft_doc::InlineObject;
+
     for block_arc in blocks.iter_mut() {
         let block = Arc::make_mut(block_arc);
         match block {
@@ -489,9 +506,35 @@ fn replace_para_text_in_blocks(blocks: &mut Blocks, target_idx: usize, cursor: &
                             props.lang_ea = Some("ko-KR".to_string());
                         }
                     }
-                    p.runs = if clean.is_empty() { Vec::new() } else { vec![Run { len: clean.len(), props }] };
-                    p.text = clean;
-                    p.objects.clear();
+                    // Preserve bookmark wrapper objects (including hidden `_bw_*` alignment markers).
+                    let mut starts = Vec::new();
+                    let mut ends = Vec::new();
+                    for obj in p.objects.drain(..) {
+                        match obj {
+                            InlineObject::BookmarkStart { .. } => starts.push(obj),
+                            InlineObject::BookmarkEnd { .. } => ends.push(obj),
+                            _ => {}
+                        }
+                    }
+                    let obj_len = OBJ.len_utf8();
+                    let mut text = String::with_capacity(clean.len() + (starts.len() + ends.len()) * obj_len);
+                    let mut runs = Vec::new();
+                    for _ in &starts {
+                        text.push(OBJ);
+                        runs.push(Run { len: obj_len, props: p.mark.clone() });
+                    }
+                    if !clean.is_empty() {
+                        text.push_str(&clean);
+                        runs.push(Run { len: clean.len(), props });
+                    }
+                    for _ in &ends {
+                        text.push(OBJ);
+                        runs.push(Run { len: obj_len, props: p.mark.clone() });
+                    }
+                    starts.extend(ends);
+                    p.text = text;
+                    p.runs = runs;
+                    p.objects = starts;
                     p.touch();
                     return true;
                 }

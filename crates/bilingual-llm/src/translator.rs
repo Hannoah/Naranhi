@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +33,8 @@ struct Job {
     to: Lang,
     mode: TranslateMode,
     source_hash: u64,
+    prev_target_hash: u64,
+    source_sids: Vec<String>,
     payload: TranslateParaPayload,
     glossary: Vec<GlossaryPair>,
     context: ContextWindow,
@@ -123,16 +126,22 @@ impl TranslationService {
             }
             let src_text = para.side(from).text.clone();
             let source_hash = content_hash(&src_text);
+            let source_sids: Vec<String> = para.side(from).sentences.iter().map(|s| s.id.clone()).collect();
+            let prev_target_hash = if mode == TranslateMode::MinimalEdit { content_hash(&para.side(to).text) } else { 0 };
             let key = CacheKey {
                 source_hash,
+                prev_target_hash,
+                source_sent_count: source_sids.len(),
                 from_lang: from.code().to_string(),
                 to_lang: to.code().to_string(),
                 mode: mode.as_str().to_string(),
                 glossary_hash,
                 model: self.provider.model().to_string(),
             };
-            if let Some(cached_target) = self.cache_get(&key) {
-                apply_and_check(&mut doc.paragraphs[idx], idx + 1, from, to, &cached_target, &merged);
+            if let Some(cached_target) = self.cache_get(&key)
+                && let Some(remapped) = remap_sids_from_cache(&cached_target, &source_sids)
+            {
+                apply_and_check(&mut doc.paragraphs[idx], idx + 1, from, to, &remapped, &merged);
                 summary.cached += 1;
                 summary.warnings += doc.paragraphs[idx].warnings.len();
                 self.tick_progress();
@@ -141,7 +150,19 @@ impl TranslationService {
             let relevant: Vec<GlossaryPair> = merged.matching_for_text(&src_text, from).iter().map(GlossaryPair::from).collect();
             let payload = build_para_payload(para.id, para, from, to, mode);
             let context = build_context_window(doc, idx);
-            jobs.push(Job { idx, para_id: para.id, from, to, mode, source_hash, payload, glossary: relevant, context });
+            jobs.push(Job {
+                idx,
+                para_id: para.id,
+                from,
+                to,
+                mode,
+                source_hash,
+                prev_target_hash,
+                source_sids,
+                payload,
+                glossary: relevant,
+                context,
+            });
         }
 
         self.execute_jobs(doc, jobs, &merged, glossary_hash, &mut summary).await;
@@ -156,14 +177,22 @@ impl TranslationService {
         let sem = Arc::new(Semaphore::new(max_conc));
         let mut handles = Vec::new();
 
-        for chunk in jobs.chunks(BATCH_SIZE) {
-            let chunk_vec: Vec<Job> = chunk.to_vec();
-            let provider = Arc::clone(&self.provider);
-            let sem_clone = Arc::clone(&sem);
-            handles.push(tokio::spawn(async move {
-                let _permit = sem_clone.acquire().await.ok();
-                run_batch(provider, chunk_vec).await
-            }));
+        // Partition by (from, to, mode) so a batch never mixes Fresh/MinimalEdit or opposite directions.
+        let mut grouped: BTreeMap<(&'static str, &'static str, &'static str), Vec<Job>> = BTreeMap::new();
+        for job in jobs {
+            grouped.entry((job.from.code(), job.to.code(), job.mode.as_str())).or_default().push(job);
+        }
+
+        for group in grouped.into_values() {
+            for chunk in group.chunks(BATCH_SIZE) {
+                let chunk_vec: Vec<Job> = chunk.to_vec();
+                let provider = Arc::clone(&self.provider);
+                let sem_clone = Arc::clone(&sem);
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem_clone.acquire().await.ok();
+                    run_batch(provider, chunk_vec).await
+                }));
+            }
         }
 
         for handle in handles {
@@ -176,13 +205,17 @@ impl TranslationService {
                     Ok(target_sents) => {
                         let key = CacheKey {
                             source_hash: job.source_hash,
+                            prev_target_hash: job.prev_target_hash,
+                            source_sent_count: job.source_sids.len(),
                             from_lang: job.from.code().to_string(),
                             to_lang: job.to.code().to_string(),
                             mode: job.mode.as_str().to_string(),
                             glossary_hash,
                             model: self.provider.model().to_string(),
                         };
-                        self.cache_put(&key, &target_sents);
+                        if let Some(normalized) = normalize_sids_for_cache(&target_sents, &job.source_sids) {
+                            self.cache_put(&key, &normalized);
+                        }
                         apply_and_check(&mut doc.paragraphs[job.idx], job.idx + 1, job.from, job.to, &target_sents, merged);
                         summary.translated += 1;
                         summary.warnings += doc.paragraphs[job.idx].warnings.len();
@@ -273,6 +306,44 @@ impl TranslationService {
     }
 }
 
+fn merge_batch_glossary(jobs: &[Job]) -> Vec<GlossaryPair> {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for job in jobs {
+        for pair in &job.glossary {
+            if seen.insert((pair.en.clone(), pair.ko.clone())) {
+                out.push(pair.clone());
+            }
+        }
+    }
+    out
+}
+
+fn merge_batch_context(jobs: &[Job]) -> ContextWindow {
+    let before = jobs.first().map(|j| j.context.before.clone()).unwrap_or_default();
+    let after = jobs.last().map(|j| j.context.after.clone()).unwrap_or_default();
+    ContextWindow { before, after }
+}
+
+fn normalize_sids_for_cache(target_sents: &[ProposedSentence], source_sids: &[String]) -> Option<Vec<ProposedSentence>> {
+    let mut out = Vec::with_capacity(target_sents.len());
+    for sent in target_sents {
+        let pos = source_sids.iter().position(|s| s == &sent.sid)?;
+        out.push(ProposedSentence { sid: pos.to_string(), text: sent.text.clone(), split: sent.split });
+    }
+    Some(out)
+}
+
+fn remap_sids_from_cache(cached: &[ProposedSentence], source_sids: &[String]) -> Option<Vec<ProposedSentence>> {
+    let mut out = Vec::with_capacity(cached.len());
+    for sent in cached {
+        let pos: usize = sent.sid.parse().ok()?;
+        let mapped_sid = source_sids.get(pos)?.clone();
+        out.push(ProposedSentence { sid: mapped_sid, text: sent.text.clone(), split: sent.split });
+    }
+    Some(out)
+}
+
 async fn run_batch(provider: Arc<dyn Provider>, jobs: Vec<Job>) -> Vec<(Job, Result<Vec<ProposedSentence>, String>)> {
     let first = &jobs[0];
     let payload = TranslatePayload {
@@ -280,8 +351,8 @@ async fn run_batch(provider: Arc<dyn Provider>, jobs: Vec<Job>) -> Vec<(Job, Res
         from: first.from.code().to_string(),
         to: first.to.code().to_string(),
         mode: first.mode.as_str().to_string(),
-        glossary: first.glossary.clone(),
-        context: first.context.clone(),
+        glossary: merge_batch_glossary(&jobs),
+        context: merge_batch_context(&jobs),
         paragraphs: jobs.iter().map(|j| j.payload.clone()).collect(),
     };
 

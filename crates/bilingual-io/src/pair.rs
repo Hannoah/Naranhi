@@ -40,8 +40,13 @@ pub fn save_pair_atomic(
     ko_path: &Path,
 ) -> Result<(), IoError> {
     let para_ids: Vec<_> = bilingual.paragraphs.iter().map(|p| p.id).collect();
-    embed_bookmarks(en_doc, &para_ids);
-    embed_bookmarks(ko_doc, &para_ids);
+    // Only rewrite positional bookmarks when paragraph counts match so unmatched Word edits never shift IDs.
+    if collect_paragraph_texts(en_doc).len() == para_ids.len() {
+        embed_bookmarks(en_doc, &para_ids);
+    }
+    if collect_paragraph_texts(ko_doc).len() == para_ids.len() {
+        embed_bookmarks(ko_doc, &para_ids);
+    }
     apply_korean_defaults(ko_doc, DEFAULT_KOREAN_FONT);
 
     let en_rel = file_name_string(en_path)?;
@@ -131,6 +136,16 @@ fn file_name_string(path: &Path) -> Result<String, IoError> {
     path.file_name().and_then(|s| s.to_str()).map(str::to_owned).ok_or_else(|| IoError::InvalidPath(path.display().to_string()))
 }
 
+fn validate_partner_filename(rel: &str) -> Result<&Path, IoError> {
+    use std::path::Component;
+    let p = Path::new(rel);
+    let mut comps = p.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(p),
+        _ => Err(IoError::InvalidPath(format!("unsafe sidecar partner path: {rel}"))),
+    }
+}
+
 fn build_sidecar(bilingual: &BilingualDoc, self_lang: Lang, partner_rel: String) -> BiwordSidecar {
     let paragraphs = bilingual
         .paragraphs
@@ -167,7 +182,8 @@ pub fn open_pair(path: &Path, suffixes: &PairSuffixes) -> Result<OpenedPair, IoE
     let primary_doc = wordcraft_docx::read(&primary_bytes).map_err(|e| IoError::Docx(e.to_string()))?;
 
     if let Some(sidecar) = sidecar_opt {
-        let partner_path = path.parent().unwrap_or_else(|| Path::new("")).join(&sidecar.partner_relative_path);
+        let partner_name = validate_partner_filename(&sidecar.partner_relative_path)?;
+        let partner_path = path.parent().unwrap_or_else(|| Path::new("")).join(partner_name);
         if partner_path.exists() {
             let partner_bytes = std::fs::read(&partner_path)?;
             let partner_doc = wordcraft_docx::read(&partner_bytes).map_err(|e| IoError::Docx(e.to_string()))?;

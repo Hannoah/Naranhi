@@ -230,4 +230,64 @@ selection = "claude_cli"
         assert_eq!(cfg.build_provider("codex_cli").unwrap().model(), "codex-cli");
         assert_eq!(cfg.build_provider("custom_cli").unwrap().name(), "custom_cli");
     }
+
+    #[tokio::test]
+    async fn batch_groups_by_mode_merges_glossary_and_remaps_cached_sids() {
+        let mut doc = BilingualDoc::new();
+        let p1 = Paragraph::from_source(Lang::En, "Alpha clause.".into(), 1);
+        let mut p2 = Paragraph::from_both("Beta clause.".into(), "기존 번역이다.".into(), 2);
+        p2.on_user_edit(Lang::Ko, "수동 수정 번역이다.".into(), 2);
+        p2.edit_as_source(Lang::En, "Beta clause updated with Force Majeure.".into(), 2);
+        // Identical text to p1 at a different paragraph index (3) -> must share cache AND keep valid links.
+        let p3 = Paragraph::from_source(Lang::En, "Alpha clause.".into(), 3);
+        let p4 = Paragraph::from_source(Lang::En, "Gamma clause with Force Majeure.".into(), 4);
+        let (p1_id, p2_id, p3_id, p4_id) = (p1.id, p2.id, p3.id, p4.id);
+        doc.paragraphs = vec![p1, p2, p3, p4];
+
+        let glossary = Glossary::new(vec![GlossaryEntry::new("Force Majeure", "불가항력", Scope::Global)]);
+        let cache = Arc::new(Mutex::new(TranslationCache::open_in_memory().unwrap()));
+        let mock = Arc::new(EchoTranslator { calls: AtomicUsize::new(0) });
+        let svc = TranslationService::new(mock.clone(), Some(cache.clone()));
+        let summary = svc.translate_all(&mut doc, &glossary).await.unwrap();
+        assert_eq!(summary.translated, 4);
+        assert_eq!(summary.failed, 0);
+        // Fresh batch (p1, p4) and MinimalEdit batch (p2) must be split into separate calls.
+        assert!(mock.calls.load(Ordering::SeqCst) >= 2);
+        assert!(!doc.get(p1_id).unwrap().links.is_empty());
+        assert!(!doc.get(p2_id).unwrap().links.is_empty());
+        assert!(!doc.get(p4_id).unwrap().links.is_empty());
+
+        // Reset p3 to Untranslated and verify cache hit remaps sid to 3.1 so links are populated.
+        doc.get_mut(p3_id).unwrap().status = ParaStatus::Untranslated;
+        doc.get_mut(p3_id).unwrap().links.clear();
+        let before_calls = mock.calls.load(Ordering::SeqCst);
+        let cached = svc.translate_selection(&mut doc, &[p3_id], &glossary).await.unwrap();
+        assert_eq!(cached.cached, 1);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), before_calls);
+        assert_eq!(doc.get(p3_id).unwrap().links.len(), 1);
+        assert_eq!(doc.get(p3_id).unwrap().links[0].en, vec!["3.1"]);
+        assert_eq!(doc.get(p3_id).unwrap().links[0].ko, vec!["3.1"]);
+
+        // Batch glossary merge check: first paragraph has no glossary term, second does.
+        let recorder = Arc::new(MockProvider::new("mock", "m1", true));
+        let mut gdoc = BilingualDoc::new();
+        let gp1 = Paragraph::from_source(Lang::En, "Plain intro.".into(), 1);
+        let gp2 = Paragraph::from_source(Lang::En, "Force Majeure applies.".into(), 2);
+        let (gid1, gid2) = (gp1.id, gp2.id);
+        gdoc.paragraphs = vec![gp1, gp2];
+        recorder.push_json(
+            json!({
+                "paragraphs": [
+                    { "id": gid1.to_string(), "target": [{ "sid": "1.1", "text": "서문." }] },
+                    { "id": gid2.to_string(), "target": [{ "sid": "2.1", "text": "불가항력이 적용된다." }] }
+                ]
+            })
+            .to_string(),
+        );
+        let gsvc = TranslationService::new(recorder.clone(), None);
+        gsvc.translate_all(&mut gdoc, &glossary).await.unwrap();
+        let sent_req: TranslatePayload = serde_json::from_str(&recorder.recorded_requests()[0].user).unwrap();
+        assert_eq!(sent_req.glossary.len(), 1);
+        assert_eq!(sent_req.glossary[0].en, "Force Majeure");
+    }
 }

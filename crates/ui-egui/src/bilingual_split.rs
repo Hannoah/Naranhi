@@ -26,8 +26,14 @@ struct SyncContext {
 
 struct PartnerViewStyle {
     desk_bg: Color32,
+    page_bg: Color32,
     border_col: Color32,
     highlight_fill: Color32,
+    text_primary: Color32,
+    text_muted: Color32,
+    selected_bg: Color32,
+    selected_stroke: Color32,
+    hover_bg: Color32,
     dark: bool,
 }
 
@@ -59,16 +65,30 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
         .map(|p| p.scale as f32)
         .unwrap_or_else(|| (app.canvas.view.zoom as f32).clamp(0.1, 5.0) * crate::canvas::PX_PER_PT);
     let left_scroll_y = app.canvas.view.offset.1;
+    let left_total_h = match (app.canvas.shown.laid.first(), app.canvas.shown.laid.last()) {
+        (Some(first), Some(last)) => (last.bottom() - first.top()).max(0.0),
+        _ => 0.0,
+    };
+    let left_view_h = app.canvas.shown.view.height().max(1.0);
+    let left_max_scroll = (left_total_h - left_view_h).max(0.0);
+    let left_scroll_ratio = if left_max_scroll > 0.0 { (left_scroll_y as f32 / left_max_scroll).clamp(0.0, 1.0) } else { 0.0 };
     let env = craft::ui::runtime::env::Env::of(ui);
+    let accent_rgb = craft::ui::style::rgba_color(env.tokens.color.accent.solid);
+    let dark = ui.visuals().dark_mode;
     let style = PartnerViewStyle {
         desk_bg: craft::ui::style::rgba_color(env.tokens.color.surface.chrome),
+        page_bg: craft::ui::style::rgba_color(env.tokens.color.surface.panel),
         border_col: craft::ui::style::rgba_color(env.tokens.color.line.divider),
         highlight_fill: {
-            let base = craft::ui::style::rgba_color(env.tokens.color.accent.solid);
             let alpha = if app.session.sel.is_collapsed() { 28 } else { 72 };
-            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
+            Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), alpha)
         },
-        dark: ui.visuals().dark_mode,
+        text_primary: craft::ui::style::rgba_color(env.tokens.color.text.normal),
+        text_muted: craft::ui::style::rgba_color(env.tokens.color.text.muted),
+        selected_bg: Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), if dark { 48 } else { 28 }),
+        selected_stroke: Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), 140),
+        hover_bg: craft::ui::style::rgba_color(env.tokens.color.state.hover),
+        dark,
     };
 
     ui.horizontal_top(|ui| {
@@ -85,7 +105,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
                 let bui = &mut app.bilingual_ui;
                 if bui.partner_card_mode {
                     let sync_ctx = build_sync_context(active_sel, st, bui, active_lang, partner_lang, busy);
-                    show_partner_sheet(bui, ui, &sync_ctx, &st.doc.paragraphs, &mut actions);
+                    show_partner_sheet(bui, ui, &sync_ctx, &st.doc.paragraphs, &style, &mut actions);
                 } else {
                     bui.partner_pages.ensure(ui.ctx(), &st.partner_doc, st.partner_rev, page_scale);
                     let sel_rects = bui
@@ -94,8 +114,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
                         .as_deref()
                         .map(|layout| compute_partner_selection_rects(&app.session.doc, &app.session.sel, active_lang, st, layout))
                         .unwrap_or_default();
-                    let scroll_y = next_partner_scroll_y(st.sync_scroll, left_scroll_y, bui);
-                    show_partner_word_pages(ui, bui, page_scale, scroll_y, &sel_rects, &style, &mut actions);
+                    let scroll_ratio = next_partner_scroll_ratio(st.sync_scroll, left_scroll_y, left_scroll_ratio, bui);
+                    show_partner_word_pages(ui, bui, page_scale, scroll_ratio, &sel_rects, &style, &mut actions);
                 }
             }
         });
@@ -200,12 +220,12 @@ fn show_shared_toolbar(
     });
 }
 
-fn next_partner_scroll_y(sync_scroll: bool, cur_y: f64, bui: &mut BilingualUiState) -> Option<f32> {
+fn next_partner_scroll_ratio(sync_scroll: bool, cur_y: f64, ratio: f32, bui: &mut BilingualUiState) -> Option<f32> {
     if !sync_scroll || (cur_y - bui.last_left_scroll_y).abs() < 0.5 {
         return None;
     }
     bui.last_left_scroll_y = cur_y;
-    Some(cur_y.max(0.0) as f32)
+    Some(ratio.clamp(0.0, 1.0))
 }
 
 fn compute_partner_selection_rects(
@@ -288,7 +308,7 @@ fn show_partner_word_pages(
     ui: &mut Ui,
     bui: &BilingualUiState,
     page_scale: f32,
-    scroll_y: Option<f32>,
+    scroll_ratio: Option<f32>,
     sel_rects: &[(usize, wordcraft_geom::Rect)],
     style: &PartnerViewStyle,
     actions: &mut Vec<(&'static str, serde_json::Value)>,
@@ -297,8 +317,8 @@ fn show_partner_word_pages(
         let est_total_h: f32 = bui.partner_pages.textures.iter().map(|(_, sz)| sz.y + 16.0).sum();
         let scrollable_h = (est_total_h - ui.available_height()).max(0.0);
         let mut scroll = ScrollArea::both().auto_shrink([false, false]);
-        if let Some(offset_y) = scroll_y {
-            scroll = scroll.vertical_scroll_offset(offset_y.clamp(0.0, scrollable_h));
+        if let Some(ratio) = scroll_ratio {
+            scroll = scroll.vertical_scroll_offset((ratio * scrollable_h).clamp(0.0, scrollable_h));
         }
         scroll.show(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -398,16 +418,15 @@ fn show_partner_sheet(
     ui: &mut Ui,
     sync_ctx: &SyncContext,
     paragraphs: &[Paragraph],
+    style: &PartnerViewStyle,
     actions: &mut Vec<(&'static str, serde_json::Value)>,
 ) {
-    let desk_bg = Color32::from_rgb(236, 238, 242);
-    let page_bg = Color32::WHITE;
-    Frame::new().fill(desk_bg).inner_margin(Margin::same(12)).show(ui, |ui| {
+    Frame::new().fill(style.desk_bg).inner_margin(Margin::same(12)).show(ui, |ui| {
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            Frame::new().fill(page_bg).stroke(Stroke::new(1.0, Color32::from_rgb(210, 214, 220))).inner_margin(Margin::same(24)).show(ui, |ui| {
+            Frame::new().fill(style.page_bg).stroke(Stroke::new(1.0, style.border_col)).inner_margin(Margin::same(24)).show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 8.0).max(160.0));
                 for para in paragraphs {
-                    show_partner_para(bui, ui, para, sync_ctx, actions);
+                    show_partner_para(bui, ui, para, sync_ctx, style, actions);
                     ui.add_space(6.0);
                 }
             });
@@ -420,14 +439,15 @@ fn show_partner_para(
     ui: &mut Ui,
     para: &Paragraph,
     sync_ctx: &SyncContext,
+    style: &PartnerViewStyle,
     actions: &mut Vec<(&'static str, serde_json::Value)>,
 ) {
     let selected = bui.selected_para == Some(para.id);
     let is_hovered = ui.rect_contains_pointer(ui.available_rect_before_wrap().with_max_y(ui.cursor().top() + 80.0));
     let bg = if selected {
-        Color32::from_rgb(232, 242, 255)
+        style.selected_bg
     } else if is_hovered {
-        Color32::from_rgb(248, 250, 252)
+        style.hover_bg
     } else {
         Color32::TRANSPARENT
     };
@@ -435,19 +455,19 @@ fn show_partner_para(
         ParaStatus::Stale(_) => Color32::from_rgb(234, 88, 12),
         ParaStatus::Manual => Color32::from_rgb(126, 34, 206),
         ParaStatus::PendingEdit => Color32::from_rgb(22, 163, 74),
-        ParaStatus::Untranslated => Color32::from_rgb(203, 213, 225),
-        ParaStatus::Synced if selected => Color32::from_rgb(59, 130, 246),
+        ParaStatus::Untranslated => style.border_col,
+        ParaStatus::Synced if selected => style.selected_stroke,
         ParaStatus::Synced => Color32::TRANSPARENT,
     };
 
     let frame_resp = Frame::new()
         .fill(bg)
-        .stroke(if selected { Stroke::new(1.0, Color32::from_rgb(147, 197, 253)) } else { Stroke::NONE })
+        .stroke(if selected { Stroke::new(1.0, style.selected_stroke) } else { Stroke::NONE })
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             show_para_header(bui, ui, para, selected || is_hovered, sync_ctx, actions);
-            show_para_body(bui, ui, para, sync_ctx, actions);
+            show_para_body(bui, ui, para, sync_ctx, style, actions);
         });
 
     if accent != Color32::TRANSPARENT {
@@ -534,6 +554,7 @@ fn show_para_body(
     ui: &mut Ui,
     para: &Paragraph,
     sync_ctx: &SyncContext,
+    style: &PartnerViewStyle,
     actions: &mut Vec<(&'static str, serde_json::Value)>,
 ) {
     let side = para.side(sync_ctx.partner_lang);
@@ -560,9 +581,8 @@ fn show_para_body(
         render_inline_diff(ui, &side.text, &proposed);
     } else {
         let text_color = match para.status {
-            ParaStatus::Stale(_) => Color32::from_rgb(120, 120, 128),
-            ParaStatus::Untranslated => Color32::from_rgb(156, 163, 175),
-            _ => Color32::from_rgb(30, 30, 34),
+            ParaStatus::Stale(_) | ParaStatus::Untranslated => style.text_muted,
+            _ => style.text_primary,
         };
         if side.text.is_empty() && side.prefix.is_empty() {
             let resp = ui.add(
@@ -585,7 +605,7 @@ fn show_para_body(
                             RichText::new(&sent.text).color(text_color)
                         };
                         if is_hl {
-                            let hl_bg = if sync_ctx.word_fallback { Color32::from_rgb(232, 242, 255) } else { Color32::from_rgb(191, 219, 254) };
+                            let hl_bg = if sync_ctx.word_fallback { style.selected_bg } else { style.highlight_fill };
                             rich = rich.background_color(hl_bg);
                         }
                         ui.label(rich);

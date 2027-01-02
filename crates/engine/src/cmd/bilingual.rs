@@ -521,6 +521,15 @@ fn cmd_set_text(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, CmdError> {
+    static RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> = std::sync::OnceLock::new();
+    match RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())) {
+        Ok(rt) => Ok(rt),
+        Err(e) => Err(CmdError::Failed(format!("tokio runtime init failed: {e}"))),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_provider(state: &BilingualState, requested: Option<&str>, is_full: bool) -> Result<std::sync::Arc<dyn bilingual_llm::Provider>, CmdError> {
     if let Some(p) = state.provider_override.as_ref() {
         return Ok(std::sync::Arc::clone(p));
@@ -573,7 +582,7 @@ fn cmd_translate(s: &mut Session, p: &Value) -> CmdResult {
         let (tx, rx) = std::sync::mpsc::channel();
         let label = if all { "Translating All".to_string() } else { "Translating Selection".to_string() };
         std::thread::spawn(move || {
-            let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let outcome = match shared_runtime() {
                 Ok(rt) => {
                     let svc = bilingual_llm::TranslationService::new(provider, cache).with_progress(completed);
                     let res = if all {
@@ -586,7 +595,7 @@ fn cmd_translate(s: &mut Session, p: &Value) -> CmdResult {
                         Err(e) => Err(e.to_string()),
                     }
                 }
-                Err(e) => Err(format!("tokio runtime init failed: {e}")),
+                Err(e) => Err(e.to_string()),
             };
             let _ = tx.send(BilingualJobOutcome::Translate(outcome));
         });
@@ -596,10 +605,7 @@ fn cmd_translate(s: &mut Session, p: &Value) -> CmdResult {
     }
 
     let svc = bilingual_llm::TranslationService::new(provider, cache);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CmdError::Failed(format!("tokio runtime init failed: {e}")))?;
+    let rt = shared_runtime()?;
     let summary = if all {
         rt.block_on(svc.translate_all(&mut state.doc, &glossary))
     } else {
@@ -669,7 +675,7 @@ fn cmd_edit(s: &mut Session, p: &Value) -> CmdResult {
         let mut doc_clone = state.doc.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let outcome = match shared_runtime() {
                 Ok(rt) => {
                     let svc = bilingual_llm::TranslationService::new(provider, cache);
                     match rt.block_on(svc.ai_edit(&mut doc_clone, &ids, &instruction, &glossary)) {
@@ -684,7 +690,7 @@ fn cmd_edit(s: &mut Session, p: &Value) -> CmdResult {
                         Err(e) => Err(e.to_string()),
                     }
                 }
-                Err(e) => Err(format!("tokio runtime init failed: {e}")),
+                Err(e) => Err(e.to_string()),
             };
             let _ = tx.send(BilingualJobOutcome::Edit(outcome));
         });
@@ -694,10 +700,7 @@ fn cmd_edit(s: &mut Session, p: &Value) -> CmdResult {
     }
 
     let svc = bilingual_llm::TranslationService::new(provider, cache);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CmdError::Failed(format!("tokio runtime init failed: {e}")))?;
+    let rt = shared_runtime()?;
     let staged = rt.block_on(svc.ai_edit(&mut state.doc, &ids, &instruction, &glossary)).map_err(|e| CmdError::Failed(e.to_string()))?;
 
     let staged_ids: Vec<String> =
@@ -1380,5 +1383,43 @@ mod tests {
         assert_eq!(crate::bilingual::active_para_range(&s.doc, &sel), Some((0, 2)));
         assert_eq!(crate::bilingual::flat_para_index(&s.doc, &sel.focus), Some(0));
         assert_eq!(crate::bilingual::flat_para_index(&s.doc, &sel.anchor), Some(2));
+    }
+
+    #[test]
+    fn sync_from_active_doc_and_bookmark_preservation() {
+        let mut s = sample_session();
+        s.run("bilingual.init", &json!({"lang": "en"})).unwrap();
+        let p0_id = s.bilingual.as_ref().unwrap().doc.paragraphs[0].id.to_string();
+        let p2_id = s.bilingual.as_ref().unwrap().doc.paragraphs[2].id.to_string();
+
+        // Embed a bookmark on paragraph 0, then replace text via bilingual.setText -> bookmark must survive.
+        let p0_para = std::sync::Arc::make_mut(&mut s.doc.body[0]);
+        if let wordcraft_doc::Block::Para(p) = p0_para {
+            p.objects = vec![
+                wordcraft_doc::InlineObject::BookmarkStart { name: "_bw_keep".into() },
+                wordcraft_doc::InlineObject::BookmarkEnd { name: "_bw_keep".into() },
+            ];
+            p.text = format!("{}1.1 Purpose of this agreement.{}", wordcraft_doc::para::OBJ, wordcraft_doc::para::OBJ);
+            p.runs = vec![
+                wordcraft_doc::Run { len: wordcraft_doc::para::OBJ.len_utf8(), props: p.mark.clone() },
+                wordcraft_doc::Run { len: "1.1 Purpose of this agreement.".len(), props: p.mark.clone() },
+                wordcraft_doc::Run { len: wordcraft_doc::para::OBJ.len_utf8(), props: p.mark.clone() },
+            ];
+            p.touch();
+        }
+        s.run("bilingual.setText", &json!({"para_id": p0_id, "lang": "en", "text": "1.1 Updated purpose."})).unwrap();
+        let kept = s.doc.body[0]
+            .as_para()
+            .unwrap()
+            .objects
+            .iter()
+            .any(|o| matches!(o, wordcraft_doc::InlineObject::BookmarkStart { name } if name == "_bw_keep"));
+        assert!(kept, "bookmark must be preserved across bilingual.setText");
+
+        // Remove paragraph 1 directly in active doc (not at caret 0) -> p0 and p2 IDs stay aligned.
+        s.doc.body.remove(1);
+        s.sync_bilingual_from_active_doc();
+        let ids: Vec<String> = s.bilingual.as_ref().unwrap().doc.paragraphs.iter().map(|p| p.id.to_string()).collect();
+        assert_eq!(ids, vec![p0_id, p2_id]);
     }
 }
