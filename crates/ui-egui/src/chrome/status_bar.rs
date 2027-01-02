@@ -117,8 +117,36 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> (egui::Rect, f32) {
         Text::new(tl!("Track Changes: On").to_string()).show(ui);
     }
     if let Some(bi) = app.session.bilingual.as_ref() {
-        let c = bi.doc.counts();
-        Text::new(format!("EN/KR  Stale:{} · Protected:{} · Untranslated:{}  [_EN/_KR]", c.stale, c.manual, c.untranslated)).show(ui);
+        let label = {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(job) = bi.active_job.as_ref() {
+                let done = job.progress.completed.load(std::sync::atomic::Ordering::Relaxed);
+                Some(format!("{} {done}/{}", job.label, job.progress.total))
+            } else {
+                None
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None::<String>
+            }
+        };
+        let text = if let Some(busy) = label {
+            format!("EN/KR · {busy}")
+        } else {
+            let c = bi.doc.counts();
+            let mut parts = Vec::new();
+            if c.stale > 0 {
+                parts.push(format!("{} stale", c.stale));
+            }
+            if c.untranslated > 0 {
+                parts.push(format!("{} empty", c.untranslated));
+            }
+            if c.pending_edit > 0 {
+                parts.push(format!("{} pending", c.pending_edit));
+            }
+            if parts.is_empty() { "EN/KR · Synced".to_string() } else { format!("EN/KR · {}", parts.join(" · ")) }
+        };
+        Text::new(text).show(ui);
     }
     missing_fonts(app, ui);
     if app.session.prefs.overtype && item(ui, tl!("Overtype").to_string(), Some(tl!("Click to switch back to inserting").to_string())).clicked() {

@@ -652,8 +652,9 @@ impl PreferencesModel for OptionsModel<'_> {
         ));
         let advanced = page_of("advanced", tl!("Advanced"), groups);
 
+        let translation = PageSpec::custom("translation", tl!("Translation"));
         let agents = PageSpec::custom("agents", tl!("Agents"));
-        vec![general, display, proofing, save, language, accessibility, advanced, agents]
+        vec![general, display, proofing, save, language, accessibility, advanced, translation, agents]
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -787,6 +788,10 @@ impl PreferencesModel for OptionsModel<'_> {
     }
 
     fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
+        if page == "translation" {
+            crate::bilingual_pane::show_settings_body(self.app, ui);
+            return false;
+        }
         if page != "agents" {
             return false;
         }

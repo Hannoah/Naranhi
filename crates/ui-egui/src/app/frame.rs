@@ -227,8 +227,9 @@ impl WordApp {
             }
             ctx.request_repaint();
         } else if self.session.bilingual.as_ref().is_some_and(|b| b.active_job.is_some()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        crate::bilingual_pane::show_settings_modal(self, ctx);
         crate::font_download::tick(self);
         zotero::show_question(self);
         // PLAN: assumed `updates_ui::run(app: &mut WordApp)` (shell-w13, sh.A20) opens the updater's dialogs on the host.

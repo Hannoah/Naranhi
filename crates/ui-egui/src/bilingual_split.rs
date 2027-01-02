@@ -1,5 +1,6 @@
-//! Side-by-side EN / KR dual-page workspace view: active WordCraft canvas beside
-//! the aligned partner page view without reflowing the original document layout.
+//! Side-by-side EN / KR twin Word workspace: both English (left) and Korean (right) render
+//! through the exact same WordCraft `canvas::show` pipeline with identical rulers, page layout,
+//! dark mode, formatting marks, zoom, and bidirectional smooth scroll sync.
 
 use std::collections::BTreeSet;
 
@@ -7,12 +8,13 @@ use bilingual_core::{Lang, ParaId, ParaStatus, ParaWarning, Paragraph, Side, ext
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 use serde_json::json;
 use wordcraft_doc::{Document, Pos, StoryRef};
-use wordcraft_engine::Selection;
 use wordcraft_engine::bilingual::{BilingualState, active_para_range, active_para_selection, para_path_at};
+use wordcraft_engine::{Selection, Session};
 use wordcraft_layout::DocLayout;
 
 use crate::WordApp;
-use crate::bilingual_pane::{BilingualUiState, render_inline_diff};
+use crate::bilingual_pane::{BilingualUiState, ModernPalette, friendly_provider_name, primary_button, render_inline_diff, subtle_button};
+use crate::canvas::CanvasState;
 
 struct SyncContext {
     partner_lang: Lang,
@@ -34,92 +36,101 @@ struct PartnerViewStyle {
     selected_bg: Color32,
     selected_stroke: Color32,
     hover_bg: Color32,
-    dark: bool,
 }
 
-/// Render the active WordCraft editor on the left and the aligned partner language page on the right.
+/// Fixed twin slot order: English is always on the left, Korean is always on the right.
+const SLOTS: [Lang; 2] = [Lang::En, Lang::Ko];
+
+/// Render the identical twin WordCraft screens for English (left) and Korean (right).
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     let Some(active_lang) = app.session.bilingual.as_ref().map(|st| st.active_lang) else {
         crate::canvas::show(app, ui);
         return;
     };
-    let partner_lang = active_lang.other();
-    let active_title = if active_lang == Lang::En { "English" } else { "한국어" };
-    let partner_title = if partner_lang == Lang::En { "English" } else { "한국어" };
 
     let mut actions: Vec<(&'static str, serde_json::Value)> = Vec::new();
+    let palette = ModernPalette::of(ui);
+    let assistant_open = app.session.view.bilingual_pane;
     if let Some(st) = app.session.bilingual.as_ref() {
         let busy = is_job_busy(st);
-        show_shared_toolbar(ui, st, &mut app.bilingual_ui, busy, &mut actions);
-        show_live_banner(ui, st, &mut actions);
-        ui.separator();
+        show_shared_toolbar(ui, st, &mut app.bilingual_ui, &palette, busy, assistant_open, &mut actions);
+        show_live_banner(ui, st, &palette, &mut actions);
     }
 
+    let style = build_style(app, ui);
+    let accent = craft::ui::style::rgba_color(craft::ui::runtime::env::Env::of(ui).tokens.color.accent.solid);
     let total_width = ui.available_width();
-    let half_width = ((total_width - 12.0) * 0.5).max(220.0);
-    let page_scale = app
-        .canvas
-        .shown
-        .pages
-        .first()
-        .map(|p| p.scale as f32)
-        .unwrap_or_else(|| (app.canvas.view.zoom as f32).clamp(0.1, 5.0) * crate::canvas::PX_PER_PT);
-    let left_scroll_y = app.canvas.view.offset.1;
-    let left_total_h = match (app.canvas.shown.laid.first(), app.canvas.shown.laid.last()) {
-        (Some(first), Some(last)) => (last.bottom() - first.top()).max(0.0),
-        _ => 0.0,
-    };
-    let left_view_h = app.canvas.shown.view.height().max(1.0);
-    let left_max_scroll = (left_total_h - left_view_h).max(0.0);
-    let left_scroll_ratio = if left_max_scroll > 0.0 { (left_scroll_y as f32 / left_max_scroll).clamp(0.0, 1.0) } else { 0.0 };
-    let env = craft::ui::runtime::env::Env::of(ui);
-    let accent_rgb = craft::ui::style::rgba_color(env.tokens.color.accent.solid);
-    let dark = ui.visuals().dark_mode;
-    let style = PartnerViewStyle {
-        desk_bg: craft::ui::style::rgba_color(env.tokens.color.surface.chrome),
-        page_bg: craft::ui::style::rgba_color(env.tokens.color.surface.panel),
-        border_col: craft::ui::style::rgba_color(env.tokens.color.line.divider),
-        highlight_fill: {
-            let alpha = if app.session.sel.is_collapsed() { 28 } else { 72 };
-            Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), alpha)
-        },
-        text_primary: craft::ui::style::rgba_color(env.tokens.color.text.normal),
-        text_muted: craft::ui::style::rgba_color(env.tokens.color.text.muted),
-        selected_bg: Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), if dark { 48 } else { 28 }),
-        selected_stroke: Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), 140),
-        hover_bg: craft::ui::style::rgba_color(env.tokens.color.state.hover),
-        dark,
-    };
+    let total_height = ui.available_height();
+    let divider_w = 1.0;
+    let half_width = ((total_width - divider_w - 8.0) * 0.5).max(220.0);
+    let card_mode = app.bilingual_ui.partner_card_mode;
+    let sync_scroll = app.session.bilingual.as_ref().is_some_and(|st| st.sync_scroll);
+
+    // Move twin state out for this pass so `canvas::show` can borrow `app` cleanly for either pane.
+    let (mut twin_session, mut twin_canvas, mut twin_key) = prepare_twin_state(app);
+    let active_had_sync = app.canvas.sync_in.abs() > 0.01;
+    let twin_had_sync = twin_canvas.sync_in.abs() > 0.01;
+    let mut active_sync_out = 0.0_f32;
+    let mut twin_sync_out = 0.0_f32;
+    let mut switch_to_twin: Option<Selection> = None;
 
     ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(half_width, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-            show_pane_header(ui, active_title, "Active");
-            crate::canvas::show(app, ui);
-        });
-        ui.separator();
-        ui.allocate_ui_with_layout(egui::vec2(half_width, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-            show_pane_header(ui, partner_title, "Partner");
-            if let Some(st) = app.session.bilingual.as_ref() {
-                let active_sel = active_para_selection(&app.session.doc, &app.session.sel, active_lang);
-                let busy = is_job_busy(st);
-                let bui = &mut app.bilingual_ui;
-                if bui.partner_card_mode {
-                    let sync_ctx = build_sync_context(active_sel, st, bui, active_lang, partner_lang, busy);
-                    show_partner_sheet(bui, ui, &sync_ctx, &st.doc.paragraphs, &style, &mut actions);
-                } else {
-                    bui.partner_pages.ensure(ui.ctx(), &st.partner_doc, st.partner_rev, page_scale);
-                    let sel_rects = bui
-                        .partner_pages
-                        .layout
-                        .as_deref()
-                        .map(|layout| compute_partner_selection_rects(&app.session.doc, &app.session.sel, active_lang, st, layout))
-                        .unwrap_or_default();
-                    let scroll_ratio = next_partner_scroll_ratio(st.sync_scroll, left_scroll_y, left_scroll_ratio, bui);
-                    show_partner_word_pages(ui, bui, page_scale, scroll_ratio, &sel_rects, &style, &mut actions);
-                }
+        for (i, slot_lang) in SLOTS.iter().copied().enumerate() {
+            if i == 1 {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(divider_w + 8.0, total_height), egui::Sense::hover());
+                let x = rect.center().x;
+                ui.painter().line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(divider_w, style.border_col));
             }
-        });
+            let is_active = slot_lang == active_lang;
+            let title = if slot_lang == Lang::En { "English" } else { "한국어" };
+            ui.allocate_ui_with_layout(egui::vec2(half_width, total_height), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                show_twin_header(ui, title, is_active, accent);
+                let salt = if slot_lang == Lang::En { "naranhi_twin_en" } else { "naranhi_twin_ko" };
+                ui.push_id(salt, |ui| {
+                    if is_active {
+                        crate::canvas::show(app, ui);
+                        active_sync_out = std::mem::take(&mut app.canvas.sync_out);
+                    } else if card_mode {
+                        if let Some(st) = app.session.bilingual.as_ref() {
+                            let active_sel = active_para_selection(&app.session.doc, &app.session.sel, active_lang);
+                            let busy = is_job_busy(st);
+                            let sync_ctx = build_sync_context(active_sel, st, &mut app.bilingual_ui, active_lang, slot_lang, busy);
+                            show_partner_sheet(&mut app.bilingual_ui, ui, &sync_ctx, &st.doc.paragraphs, &style, &mut actions);
+                        }
+                    } else {
+                        let res = show_inactive_word_twin(app, ui, &mut twin_session, &mut twin_canvas, active_lang, &style);
+                        twin_sync_out = res.sync_out;
+                        if let Some(sel) = res.clicked_sel {
+                            switch_to_twin = Some(sel);
+                        }
+                    }
+                });
+            });
+        }
     });
+
+    // Bidirectional scroll sync without clamp ping-pong: never echo back a pane that just received `sync_in`.
+    if sync_scroll && !card_mode {
+        if !active_had_sync && active_sync_out.abs() > 0.5 && active_sync_out.abs() < 2000.0 {
+            twin_canvas.sync_in += active_sync_out;
+        } else if !twin_had_sync && twin_sync_out.abs() > 0.5 && twin_sync_out.abs() < 2000.0 {
+            app.canvas.sync_in += twin_sync_out;
+        }
+    } else {
+        app.canvas.sync_in = 0.0;
+        twin_canvas.sync_in = 0.0;
+    }
+
+    // Put twin state back before handling click-to-switch or ribbon/toolbar actions.
+    app.bilingual_ui.twin_session = Some(twin_session);
+    app.bilingual_ui.twin_canvas = twin_canvas;
+    app.bilingual_ui.twin_synced_key = twin_key.take();
+
+    if let Some(clicked_sel) = switch_to_twin {
+        switch_active_into_twin(app, clicked_sel);
+        ui.ctx().request_repaint();
+    }
 
     for (cmd, params) in actions {
         if let Err(err) = app.run(cmd, params) {
@@ -128,10 +139,183 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     }
 }
 
-fn show_pane_header(ui: &mut Ui, title: &str, role: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).strong().small());
-        ui.label(RichText::new(role).small().weak());
+struct TwinPassResult {
+    sync_out: f32,
+    clicked_sel: Option<Selection>,
+}
+
+fn build_style(app: &WordApp, ui: &Ui) -> PartnerViewStyle {
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let accent_rgb = craft::ui::style::rgba_color(env.tokens.color.accent.solid);
+    let dark = ui.visuals().dark_mode;
+    PartnerViewStyle {
+        desk_bg: craft::ui::style::rgba_color(env.tokens.color.surface.chrome),
+        page_bg: craft::ui::style::rgba_color(env.tokens.color.surface.panel),
+        border_col: craft::ui::style::rgba_color(env.tokens.color.line.divider),
+        highlight_fill: {
+            let alpha = if app.session.sel.is_collapsed() { 26 } else { 64 };
+            Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), alpha)
+        },
+        text_primary: craft::ui::style::rgba_color(env.tokens.color.text.normal),
+        text_muted: craft::ui::style::rgba_color(env.tokens.color.text.muted),
+        selected_bg: Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), if dark { 48 } else { 28 }),
+        selected_stroke: Color32::from_rgba_unmultiplied(accent_rgb.r(), accent_rgb.g(), accent_rgb.b(), 140),
+        hover_bg: craft::ui::style::rgba_color(env.tokens.color.state.hover),
+    }
+}
+
+fn prepare_twin_state(app: &mut WordApp) -> (Session, CanvasState, Option<(ParaId, Lang, u64)>) {
+    let mut twin_session = app.bilingual_ui.twin_session.take().unwrap_or_else(|| Session::new(Document::new()));
+    let mut twin_canvas = std::mem::take(&mut app.bilingual_ui.twin_canvas);
+    let mut twin_key = app.bilingual_ui.twin_synced_key.take();
+
+    if let Some(st) = app.session.bilingual.as_ref() {
+        let wanted = (st.doc.pair_id, st.active_lang.other(), st.partner_rev);
+        if twin_key != Some(wanted) {
+            if let Some((prev_pair, prev_partner_lang, _)) = twin_key
+                && prev_pair == wanted.0
+                && prev_partner_lang != wanted.1
+            {
+                // Side flipped externally (e.g. Ctrl+Tab / Assistant button): keep each language's scroll/zoom state attached to its fixed slot.
+                std::mem::swap(&mut app.canvas, &mut twin_canvas);
+            }
+            twin_session.set_document(st.partner_doc.clone());
+            // `set_document` assigns a new document_id, invalidating `doc_snapshot` while preserving scroll offset.
+            twin_canvas.page_keys = Default::default();
+            twin_canvas.settled_pages.clear();
+            twin_canvas.scroll_to_caret = false;
+            twin_canvas.focus_pending = false;
+            twin_key = Some(wanted);
+        }
+    }
+
+    // Mirror every view & display preference so both Word screens render identically.
+    twin_session.view = app.session.view.clone();
+    twin_session.prefs = app.session.prefs.clone();
+    twin_canvas.focus_pending = false;
+    twin_canvas.scroll_to_caret = false;
+
+    (twin_session, twin_canvas, twin_key)
+}
+
+fn show_inactive_word_twin(
+    app: &mut WordApp,
+    ui: &mut Ui,
+    twin_session: &mut Session,
+    twin_canvas: &mut CanvasState,
+    active_lang: Lang,
+    style: &PartnerViewStyle,
+) -> TwinPassResult {
+    let pane_rect = ui.available_rect_before_wrap();
+    let pointer_pressed_in_pane =
+        ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| pane_rect.contains(p))) && !app.modal_open();
+
+    // Reuse cached partner highlight rects when selection and partner document did not change.
+    let partner_rev = app.session.bilingual.as_ref().map_or(0, |st| st.partner_rev);
+    let hl_key = (app.session.document_id(), app.session.rev(), app.session.sel.clone(), partner_rev);
+    let sel_rects = match &app.bilingual_ui.cached_partner_hl {
+        Some((d, r, s, pr, cached)) if *d == hl_key.0 && *r == hl_key.1 && *s == hl_key.2 && *pr == hl_key.3 => cached.clone(),
+        _ => {
+            let computed = app
+                .session
+                .bilingual
+                .as_ref()
+                .map(|st| compute_partner_selection_rects(&app.session.doc, &app.session.sel, active_lang, st, &twin_session.layout()))
+                .unwrap_or_default();
+            app.bilingual_ui.cached_partner_hl = Some((hl_key.0, hl_key.1, hl_key.2, hl_key.3, computed.clone()));
+            computed
+        }
+    };
+
+    let view_before = (twin_session.view.zoom, twin_session.view.fit.clone(), twin_session.view.hide_white_space);
+
+    // Temporarily mount twin session & canvas so the exact same WordCraft renderer runs on both sides.
+    std::mem::swap(&mut app.session, twin_session);
+    std::mem::swap(&mut app.canvas, twin_canvas);
+    crate::canvas::show(app, ui);
+    let sync_out = std::mem::take(&mut app.canvas.sync_out);
+    let placed_pages = app.canvas.shown.pages.clone();
+    let clicked_sel = if pointer_pressed_in_pane { Some(app.session.sel.clone()) } else { None };
+    let view_after = (app.session.view.zoom, app.session.view.fit.clone(), app.session.view.hide_white_space);
+    std::mem::swap(&mut app.session, twin_session);
+    std::mem::swap(&mut app.canvas, twin_canvas);
+
+    // Propagate zoom / fit / hide-whitespace changes made in the twin back to the shared View state.
+    if view_after != view_before {
+        app.session.view.zoom = view_after.0;
+        app.session.view.fit = view_after.1;
+        app.session.view.hide_white_space = view_after.2;
+    }
+
+    // Paint subtle aligned sentence/paragraph highlight directly over the twin's placed Word pages.
+    if !sel_rects.is_empty() {
+        let painter = ui.painter();
+        for placed in &placed_pages {
+            let page_scale = placed.scale as f32;
+            for (p_idx, r) in &sel_rects {
+                if *p_idx != placed.page {
+                    continue;
+                }
+                let min = placed.rect.min + egui::vec2(r.x * page_scale, r.y * page_scale);
+                let max = placed.rect.min + egui::vec2((r.x + r.w) * page_scale, (r.y + r.h) * page_scale);
+                painter.rect_filled(egui::Rect::from_min_max(min, max), 1.0, style.highlight_fill);
+            }
+        }
+    }
+
+    TwinPassResult { sync_out, clicked_sel }
+}
+
+/// Swap the active editing side into the twin the user just clicked, preserving both panes'
+/// screen position, scroll offsets, and the clicked caret location with zero flicker.
+fn switch_active_into_twin(app: &mut WordApp, clicked_sel: Selection) {
+    let prev_active_doc = app.session.doc.clone();
+    let prev_active_lang = match app.session.bilingual.as_ref() {
+        Some(st) => st.active_lang,
+        None => return,
+    };
+    let prev_pair_id = app.session.bilingual.as_ref().map(|st| st.doc.pair_id);
+    if app.run("bilingual.switchSide", json!({})).is_err() {
+        return;
+    }
+    app.session.sel = clicked_sel;
+    std::mem::swap(&mut app.canvas, &mut app.bilingual_ui.twin_canvas);
+    app.canvas.scroll_to_caret = false;
+    app.canvas.focus_pending = true;
+    app.canvas.ime_preedit.clear();
+    app.canvas.ime_preedit_range = None;
+    app.canvas.ime_window_cache = None;
+    app.canvas.ime_interrupt_now = true;
+    app.bilingual_ui.twin_canvas.focus_pending = false;
+    app.bilingual_ui.twin_canvas.ime_preedit.clear();
+    app.bilingual_ui.twin_canvas.ime_preedit_range = None;
+
+    if let Some(twin_session) = app.bilingual_ui.twin_session.as_mut() {
+        twin_session.set_document(prev_active_doc);
+        if let (Some(pair_id), Some(st)) = (prev_pair_id, app.session.bilingual.as_ref()) {
+            app.bilingual_ui.twin_synced_key = Some((pair_id, prev_active_lang, st.partner_rev));
+        }
+    }
+}
+
+fn show_twin_header(ui: &mut Ui, title: &str, is_active: bool, accent: Color32) {
+    let p = ModernPalette::of(ui);
+    let h = 28.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, p.panel);
+    let bottom = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 1.0), rect.right_bottom());
+    ui.painter().rect_filled(bottom, 0.0, p.border);
+    if is_active {
+        let active_bar = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom());
+        ui.painter().rect_filled(active_bar, 0.0, accent);
+    }
+    let child_rect = rect.shrink2(egui::vec2(12.0, 0.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(child_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), 3.0, if is_active { accent } else { p.border });
+        ui.add_space(6.0);
+        let label = if is_active { RichText::new(title).strong().small().color(p.text) } else { RichText::new(title).small().color(p.muted) };
+        ui.label(label);
     });
 }
 
@@ -186,46 +370,77 @@ fn show_shared_toolbar(
     ui: &mut Ui,
     st: &BilingualState,
     bui: &mut BilingualUiState,
+    p: &ModernPalette,
     busy: bool,
+    assistant_open: bool,
     actions: &mut Vec<(&'static str, serde_json::Value)>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(!bui.partner_card_mode, RichText::new("Page").small()).clicked() {
-            bui.partner_card_mode = false;
-        }
-        if ui.selectable_label(bui.partner_card_mode, RichText::new("Cards").small()).clicked() {
-            bui.partner_card_mode = true;
-        }
-        ui.separator();
-        if ui.add_enabled(!busy, egui::Button::new(RichText::new("Translate All").small())).clicked() {
-            actions.push(("bilingual.translate", json!({"all": true, "async": true})));
-        }
-        if ui.add_enabled(!busy, egui::Button::new(RichText::new("Translate Selection").small())).clicked() {
-            actions.push(("bilingual.translateSelection", json!({"async": true})));
-        }
-        if ui.small_button("Switch Side (Ctrl+Tab)").clicked() {
-            actions.push(("bilingual.switchSide", json!({})));
-        }
-        if ui.small_button("Assistant").clicked() {
-            actions.push(("bilingual.assistantPane", json!({})));
-        }
-        if !st.available_providers.is_empty() {
-            ui.separator();
-            for prov in &st.available_providers {
-                if ui.selectable_label(prov == &st.active_provider, RichText::new(prov).small()).clicked() {
-                    actions.push(("bilingual.toggleView", json!({"active_provider": prov})));
-                }
+    let counts = st.doc.counts();
+    let prov_label = friendly_provider_name(&st.active_provider);
+    Frame::new().fill(p.panel).stroke(Stroke::new(0.0, Color32::TRANSPARENT)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            // Segmented Page / Cards pill control.
+            Frame::new().fill(p.chrome).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(7)).inner_margin(Margin::same(2)).show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (label, is_cards) in [("Page", false), ("Cards", true)] {
+                        let active = bui.partner_card_mode == is_cards;
+                        let btn = egui::Button::new(RichText::new(label).small().color(if active { p.text } else { p.muted }))
+                            .fill(if active { p.panel } else { Color32::TRANSPARENT })
+                            .stroke(if active { Stroke::new(1.0, p.border) } else { Stroke::NONE })
+                            .corner_radius(CornerRadius::same(5));
+                        if ui.add(btn).clicked() {
+                            bui.partner_card_mode = is_cards;
+                        }
+                    }
+                },
+            );
+
+            ui.add_space(10.0);
+
+            // Quiet status pills (shown only when attention is needed).
+            if counts.stale > 0 {
+                status_pill(ui, &format!("Stale {}", counts.stale), p.warn, p.warn_soft);
             }
-        }
+            if counts.untranslated > 0 {
+                status_pill(ui, &format!("Empty {}", counts.untranslated), p.accent, p.accent_soft);
+            }
+            if counts.pending_edit > 0 {
+                status_pill(ui, &format!("Pending {}", counts.pending_edit), p.ok, p.ok_soft);
+            }
+
+            // Right-aligned modern action cluster; AI provider selection lives in Settings.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.add(subtle_button(&format!("⚙ {prov_label}"), bui.settings_open, p)).on_hover_text("Translation & AI Settings").clicked() {
+                    bui.settings_open = true;
+                }
+                if ui.add(subtle_button("Assistant", assistant_open, p)).clicked() {
+                    actions.push(("bilingual.assistantPane", json!({})));
+                }
+                if ui.add_enabled(!busy, primary_button("Translate All", !busy, p)).clicked() {
+                    actions.push(("bilingual.translate", json!({"all": true, "async": true})));
+                }
+                if ui.add_enabled(!busy, subtle_button("Selection", false, p)).clicked() {
+                    actions.push(("bilingual.translateSelection", json!({"async": true})));
+                }
+            });
+        });
     });
+    let r = ui.min_rect();
+    ui.painter().line_segment([egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())], Stroke::new(1.0, p.border));
 }
 
-fn next_partner_scroll_ratio(sync_scroll: bool, cur_y: f64, ratio: f32, bui: &mut BilingualUiState) -> Option<f32> {
-    if !sync_scroll || (cur_y - bui.last_left_scroll_y).abs() < 0.5 {
-        return None;
-    }
-    bui.last_left_scroll_y = cur_y;
-    Some(ratio.clamp(0.0, 1.0))
+fn status_pill(ui: &mut Ui, label: &str, dot: Color32, bg: Color32) {
+    Frame::new().fill(bg).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 3.0, dot);
+            ui.label(RichText::new(label).size(11.0).color(dot));
+        });
+    });
 }
 
 fn compute_partner_selection_rects(
@@ -304,112 +519,44 @@ fn partner_sentence_offsets(
     span.unwrap_or((0, para_len))
 }
 
-fn show_partner_word_pages(
-    ui: &mut Ui,
-    bui: &BilingualUiState,
-    page_scale: f32,
-    scroll_ratio: Option<f32>,
-    sel_rects: &[(usize, wordcraft_geom::Rect)],
-    style: &PartnerViewStyle,
-    actions: &mut Vec<(&'static str, serde_json::Value)>,
-) {
-    Frame::new().fill(style.desk_bg).inner_margin(Margin::symmetric(8, 12)).show(ui, |ui| {
-        let est_total_h: f32 = bui.partner_pages.textures.iter().map(|(_, sz)| sz.y + 16.0).sum();
-        let scrollable_h = (est_total_h - ui.available_height()).max(0.0);
-        let mut scroll = ScrollArea::both().auto_shrink([false, false]);
-        if let Some(ratio) = scroll_ratio {
-            scroll = scroll.vertical_scroll_offset((ratio * scrollable_h).clamp(0.0, scrollable_h));
-        }
-        scroll.show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                for (idx, (tex, size)) in bui.partner_pages.textures.iter().enumerate() {
-                    let page_resp = Frame::new()
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0, style.border_col))
-                        .shadow(egui::Shadow {
-                            offset: [0, 2],
-                            blur: 8,
-                            spread: 0,
-                            color: Color32::from_black_alpha(if style.dark { 90 } else { 32 }),
-                        })
-                        .show(ui, |ui| {
-                            let img = egui::Image::from_texture((tex.id(), *size)).sense(egui::Sense::click());
-                            let resp = ui.add(img).on_hover_text("Double-click to edit this side");
-                            if resp.double_clicked() {
-                                actions.push(("bilingual.switchSide", json!({})));
-                            }
-                            resp
-                        })
-                        .inner;
-                    paint_partner_selection(ui, page_resp.rect.min, page_scale, idx, sel_rects, style.highlight_fill);
-                    ui.add_space(16.0);
-                }
-            });
-        });
-    });
-}
-
-fn paint_partner_selection(
-    ui: &Ui,
-    origin: egui::Pos2,
-    page_scale: f32,
-    page_idx: usize,
-    sel_rects: &[(usize, wordcraft_geom::Rect)],
-    fill: Color32,
-) {
-    let painter = ui.painter();
-    for (p_idx, r) in sel_rects {
-        if *p_idx != page_idx {
-            continue;
-        }
-        let min = origin + egui::vec2(r.x * page_scale, r.y * page_scale);
-        let max = origin + egui::vec2((r.x + r.w) * page_scale, (r.y + r.h) * page_scale);
-        painter.rect_filled(egui::Rect::from_min_max(min, max), 1.0, fill);
-    }
-}
-
-fn show_live_banner(ui: &mut Ui, st: &BilingualState, actions: &mut Vec<(&'static str, serde_json::Value)>) {
+fn show_live_banner(ui: &mut Ui, st: &BilingualState, p: &ModernPalette, actions: &mut Vec<(&'static str, serde_json::Value)>) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(job) = st.active_job.as_ref() {
         let done = job.progress.completed.load(std::sync::atomic::Ordering::Relaxed);
         let total = job.progress.total;
         let secs = job.progress.started_at.elapsed().as_secs_f32();
-        let prov = &job.progress.provider;
-        Frame::new()
-            .fill(Color32::from_rgb(239, 246, 255))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(147, 197, 253)))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
-                    ui.label(RichText::new(format!("{prov} · {} ({done}/{total}) · {secs:.1}s", job.label)).small().strong());
+        let prov = friendly_provider_name(&job.progress.provider);
+        Frame::new().fill(p.panel).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.0, p.accent);
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("{} {done}/{total}", job.label)).small().color(p.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{prov} · {secs:.0}s")).small().color(p.muted));
                 });
-                let frac = if total > 0 { (done as f32 / total as f32).clamp(0.05, 1.0) } else { 0.5 };
-                ui.add(egui::ProgressBar::new(frac).animate(true).desired_height(5.0));
             });
-        ui.add_space(4.0);
+        });
+        let frac = if total > 0 { (done as f32 / total as f32).clamp(0.03, 1.0) } else { 0.35 };
+        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), egui::Sense::hover());
+        ui.painter().rect_filled(bar_rect, 0.0, p.border);
+        let fill_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(bar_rect.width() * frac, bar_rect.height()));
+        ui.painter().rect_filled(fill_rect, 0.0, p.accent);
         return;
     }
 
     if let Some((msg, is_err)) = st.last_banner.as_ref() {
-        let (bg, border, fg) = if *is_err {
-            (Color32::from_rgb(254, 242, 242), Color32::from_rgb(252, 165, 165), Color32::from_rgb(185, 28, 28))
-        } else {
-            (Color32::from_rgb(236, 253, 245), Color32::from_rgb(110, 231, 183), Color32::from_rgb(6, 95, 70))
-        };
-        Frame::new().fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(10, 5)).show(
-            ui,
-            |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(msg).small().color(fg));
+        let (bg, fg) = if *is_err { (p.bad_soft, p.bad) } else { (p.ok_soft, p.ok) };
+        Frame::new().fill(bg).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(msg).small().color(fg));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").clicked() {
                         actions.push(("bilingual.toggleView", json!({"dismiss_banner": true})));
                     }
                 });
-            },
-        );
-        ui.add_space(4.0);
+            });
+        });
     }
 }
 

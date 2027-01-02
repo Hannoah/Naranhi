@@ -21,7 +21,7 @@ pub(super) fn translate(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             st.sync_selection,
             st.show_sent_ids,
             st.doc.internal_provider_only,
-            if st.active_provider.is_empty() { "Default".to_string() } else { st.active_provider.clone() },
+            if st.active_provider.is_empty() { "Default".to_string() } else { crate::bilingual_pane::friendly_provider_name(&st.active_provider) },
         ),
         None => (true, true, false, false, "Default".to_string()),
     };
@@ -92,7 +92,9 @@ pub(super) fn translate(row: &mut RibbonRow<'_>, app: &mut WordApp) {
 
     row.group(RibbonGroup::new("translate.engine", tl!("Engine").to_string(), IconId::new("readMode").into()), |ui| {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            Text::new(format!("Provider: {provider_name}")).show(ui);
+            Button::command(CommandRef::with_params("ui.backstage", json!({"value": true, "page": "options", "pane": "translation"})))
+                .label(format!("{}: {provider_name}", tl!("AI")))
+                .show(ui);
             if let Some(val) = toggle_row(ui, "Internal Only", internal_only, has_pair) {
                 run_cmd = Some(("bilingual.toggleView", json!({"internal_provider_only": val})));
             }
